@@ -1,0 +1,777 @@
+#!/usr/bin/env python3
+"""End-to-end tests for bup and bup_silo.
+
+Starts real bup_silo servers on ephemeral ports and drives the real bup
+client against them. Every test gets its own temporary HOME directories for
+the silo and the client(s), so nothing touches the user's configuration.
+
+usage: integration_test.py --bup build/bup --silo build/bup_silo [-v] [unittest args]
+"""
+
+import argparse
+import hashlib
+import os
+import shutil
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+BUP = None
+SILO = None
+PROTOCOL_VERSION = 1
+MAGIC = 0x42555031
+
+
+# ---------------------------------------------------------------------------
+# helpers
+
+class Silo:
+    """A bup_silo process with its own HOME and root."""
+
+    def __init__(self, base, name="silo", accounts=None):
+        self.home = os.path.join(base, name + "_home")
+        self.root = os.path.join(base, name + "_root")
+        os.makedirs(self.home)
+        self.env = dict(os.environ, HOME=self.home)
+        self.name = name
+        self.proc = None
+        self.port = None
+        run([SILO, "init", self.root, "--name", name], env=self.env)
+        for account, password in (accounts or {"JOHN": "pw-john"}).items():
+            self.add_user(account, password)
+
+    def add_user(self, account, password):
+        run([SILO, "adduser", account, "--password-stdin"], env=self.env, input=password + "\n")
+
+    def start(self):
+        port_file = os.path.join(self.home, "port")
+        if os.path.exists(port_file):
+            os.unlink(port_file)
+        self.log = open(os.path.join(self.home, "silo.out"), "a")
+        args = [SILO, "--verbose", "serve", "--port", str(self.port or 0), "--port-file", port_file]
+        self.proc = subprocess.Popen(args, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if os.path.exists(port_file):
+                with open(port_file) as f:
+                    self.port = int(f.read())
+                return self
+            if self.proc.poll() is not None:
+                raise RuntimeError("bup_silo exited: " + self.output())
+            time.sleep(0.05)
+        raise RuntimeError("bup_silo did not start")
+
+    def stop(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+        if getattr(self, "log", None):
+            self.log.close()
+            self.log = None
+
+    def output(self):
+        try:
+            with open(os.path.join(self.home, "silo.out")) as f:
+                return f.read()
+        except OSError:
+            return ""
+
+    def fingerprint(self):
+        return run([SILO, "fingerprint"], env=self.env).stdout.strip()
+
+    def path(self, account, client_path, *rest):
+        return os.path.join(self.root, account, client_path.lstrip("/"), *rest)
+
+
+class Client:
+    """A bup client with its own HOME (~/.bup/config.json)."""
+
+    def __init__(self, base, name="client"):
+        self.home = os.path.join(base, name + "_home")
+        os.makedirs(self.home)
+        self.env = dict(os.environ, HOME=self.home)
+
+    def bup(self, *args, cwd=None, input=None, check=True):
+        return run([BUP] + list(args), env=self.env, cwd=cwd, input=input, check=check)
+
+    def add_silo(self, silo, name="home", account="JOHN", password="pw-john", check=True):
+        return self.bup("silo", "add", name, "127.0.0.1:%d" % silo.port, "--account", account,
+                        "--password-stdin", "--yes", input=password + "\n", check=check)
+
+
+def run(args, env=None, cwd=None, input=None, check=True, timeout=120):
+    p = subprocess.run(args, env=env, cwd=cwd, input=input, capture_output=True, text=True, timeout=timeout)
+    if check and p.returncode != 0:
+        raise AssertionError("command failed (%d): %s\nstdout:\n%s\nstderr:\n%s"
+                             % (p.returncode, " ".join(args), p.stdout, p.stderr))
+    return p
+
+
+def write(path, data, mtime=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    mode = "wb" if isinstance(data, bytes) else "w"
+    with open(path, mode) as f:
+        f.write(data)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def listdir(path):
+    return sorted(os.listdir(path))
+
+
+def versions(directory, stem):
+    return [n for n in listdir(directory) if n.startswith(stem + ".$")]
+
+
+# ---------------------------------------------------------------------------
+# raw protocol client (for tests the bup CLI cannot express)
+
+def frame(msg_type, payload):
+    return struct.pack(">IB", len(payload), msg_type) + payload
+
+
+def s32(b):
+    return struct.pack(">I", len(b)) + b
+
+
+class RawClient:
+    def __init__(self, port):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        raw = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.sock = ctx.wrap_socket(raw)
+        self.buf = b""
+
+    def send(self, msg_type, payload):
+        self.sock.sendall(frame(msg_type, payload))
+
+    def recv(self):
+        while len(self.buf) < 5 or len(self.buf) < 5 + struct.unpack(">I", self.buf[:4])[0]:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise EOFError("connection closed")
+            self.buf += chunk
+        n, t = struct.unpack(">IB", self.buf[:5])
+        payload = self.buf[5:5 + n]
+        self.buf = self.buf[5 + n:]
+        return t, payload
+
+    def hello(self, user, password, version=PROTOCOL_VERSION, os_id=1):
+        payload = struct.pack(">IIB", MAGIC, version, os_id) + s32(user.encode()) + s32(password.encode()) + s32(b"test")
+        self.send(1, payload)
+        return self.recv()
+
+    def close(self):
+        self.sock.close()
+
+
+def parse_error(payload):
+    code = struct.unpack(">I", payload[:4])[0]
+    n = struct.unpack(">I", payload[4:8])[0]
+    return code, payload[8:8 + n].decode()
+
+
+# ---------------------------------------------------------------------------
+
+class BupTestCase(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="bup_it_", dir=os.environ.get("TMPDIR"))
+        self.silos = []
+        self.data = os.path.join(self.base, "data")
+        os.makedirs(self.data)
+
+    def tearDown(self):
+        for s in self.silos:
+            s.stop()
+        if self._outcome_failed():
+            for s in self.silos:
+                sys.stderr.write("\n--- %s output ---\n%s" % (s.name, s.output()))
+        for root, dirs, files in os.walk(self.base):
+            for d in dirs:
+                try:
+                    os.chmod(os.path.join(root, d), 0o755)
+                except OSError:
+                    pass
+        shutil.rmtree(self.base, ignore_errors=True)
+
+    def _outcome_failed(self):
+        outcome = getattr(self, "_outcome", None)
+        result = getattr(outcome, "result", None)
+        if result is None:
+            return False
+        return any(t is self for t, _ in result.failures + result.errors)
+
+    def new_silo(self, name="silo", accounts=None):
+        s = Silo(self.base, name, accounts).start()
+        self.silos.append(s)
+        return s
+
+    def setup_tree(self, silo=None, client_name="client"):
+        silo = silo or self.new_silo()
+        client = Client(self.base, client_name)
+        client.add_silo(silo)
+        client.bup("include", "*", cwd=self.data)
+        return silo, client
+
+
+class TestBackup(BupTestCase):
+    def test_basic_backup_layout_and_metadata(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "foo.txt"), "hello", mtime=1600000000)
+        write(os.path.join(self.data, "projects", "deep", "x.bin"), os.urandom(100000))
+        write(os.path.join(self.data, ".hidden"), "dotfile")
+        os.makedirs(os.path.join(self.data, "emptydir"))
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("uploaded", out)
+        self.assertIn("backup complete", out)
+
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(read(os.path.join(dst, "foo.txt")), b"hello")
+        self.assertEqual(read(os.path.join(dst, ".hidden")), b"dotfile")
+        self.assertEqual(read(os.path.join(dst, "projects", "deep", "x.bin")),
+                         read(os.path.join(self.data, "projects", "deep", "x.bin")))
+        self.assertTrue(os.path.isdir(os.path.join(dst, "emptydir")))
+        self.assertFalse(os.path.exists(os.path.join(dst, ".bup")), ".bup must not be backed up")
+        st = os.stat(os.path.join(dst, "foo.txt"))
+        self.assertEqual(int(st.st_mtime), 1600000000, "modification time preserved")
+        self.assertEqual(st.st_mode & 0o222, 0, "backed up files are read-only")
+
+        # Second run: nothing to transfer.
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertNotIn("uploaded ", out.replace("uploaded (", ""))
+        self.assertIn("unchanged", out)
+        self.assertIn("0 uploaded", out)
+
+    def test_modified_file_keeps_previous_version(self):
+        silo, client = self.setup_tree()
+        f = os.path.join(self.data, "foo.txt")
+        write(f, "version 1", mtime=1600000000)
+        client.bup("backup", cwd=self.data)
+        write(f, "version 2!", mtime=1600000100)
+        client.bup("backup", cwd=self.data)
+        write(f, "version 3!", mtime=1600000200)  # same size as v2: goes via hash
+        client.bup("backup", cwd=self.data)
+
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(read(os.path.join(dst, "foo.txt")), b"version 3!")
+        old = versions(dst, "foo")
+        self.assertEqual(len(old), 2, old)
+        contents = sorted(read(os.path.join(dst, n)) for n in old)
+        self.assertEqual(contents, [b"version 1", b"version 2!"])
+        for n in old:
+            self.assertRegex(n, r"^foo\.\$\d{4}-\d\d-\d\d-\d{6}(-\d+)?\.txt$")
+
+    def test_touch_without_change_creates_no_version(self):
+        silo, client = self.setup_tree()
+        f = os.path.join(self.data, "foo.txt")
+        write(f, "same", mtime=1600000000)
+        client.bup("backup", cwd=self.data)
+        os.utime(f, (1600009999, 1600009999))
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("timestamps updated", out)
+        self.assertEqual(versions(silo.path("JOHN", self.data), "foo"), [])
+
+    def test_deleted_files_and_directories_are_archived(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "keep.txt"), "keep")
+        write(os.path.join(self.data, "gone.txt"), "gone")
+        write(os.path.join(self.data, "somedir", "inner.txt"), "inner")
+        client.bup("backup", cwd=self.data)
+        os.unlink(os.path.join(self.data, "gone.txt"))
+        shutil.rmtree(os.path.join(self.data, "somedir"))
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("archived", out)
+
+        dst = silo.path("JOHN", self.data)
+        names = listdir(dst)
+        self.assertIn("keep.txt", names)
+        self.assertNotIn("gone.txt", names)
+        self.assertNotIn("somedir", names)
+        self.assertEqual(len(versions(dst, "gone")), 1)
+        dirs = [n for n in names if n.startswith("somedir.$")]
+        self.assertEqual(len(dirs), 1)
+        self.assertEqual(read(os.path.join(dst, dirs[0], "inner.txt")), b"inner")
+
+        # Recreating the directory starts fresh next to the archived one.
+        write(os.path.join(self.data, "somedir", "new.txt"), "new")
+        client.bup("backup", cwd=self.data)
+        self.assertEqual(listdir(os.path.join(dst, "somedir")), ["new.txt"])
+
+    def test_deduplication_of_copies_and_renames(self):
+        silo, client = self.setup_tree()
+        payload = os.urandom(200000)
+        write(os.path.join(self.data, "a.bin"), payload)
+        write(os.path.join(self.data, "copy1.bin"), payload)
+        write(os.path.join(self.data, "sub", "copy2.bin"), payload)
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertEqual(out.count("uploaded   "), 1, out)
+        self.assertEqual(out.count("dedup      "), 2, out)
+
+        # Rename: no content transfer.
+        os.rename(os.path.join(self.data, "a.bin"), os.path.join(self.data, "renamed.bin"))
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("dedup", out)
+        self.assertIn("0 uploaded", out)
+
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(read(os.path.join(dst, "renamed.bin")), payload)
+        self.assertEqual(len(versions(dst, "a")), 1)  # old name kept as history
+        # One content object in the store.
+        objects = []
+        for r, _, files in os.walk(os.path.join(silo.root, ".bup_silo", "objects")):
+            objects += files
+        self.assertEqual(len(objects), 1)
+        # On hardlink-capable filesystems the copies share one inode.
+        inodes = {os.stat(os.path.join(dst, n)).st_ino for n in ["renamed.bin", "copy1.bin"]}
+        st = os.stat(os.path.join(dst, "copy1.bin"))
+        if st.st_nlink > 1:
+            self.assertEqual(len(inodes), 1)
+
+    def test_dedup_across_clients(self):
+        silo = self.new_silo(accounts={"JOHN": "pw-john", "MARY": "pw-mary"})
+        payload = os.urandom(50000)
+        john = Client(self.base, "john")
+        john.add_silo(silo)
+        mary = Client(self.base, "mary")
+        mary.add_silo(silo, account="MARY", password="pw-mary")
+        d1 = os.path.join(self.base, "john_data")
+        d2 = os.path.join(self.base, "mary_data")
+        write(os.path.join(d1, "f.bin"), payload)
+        write(os.path.join(d2, "g.bin"), payload)
+        john.bup("include", "*", cwd=d1)
+        mary.bup("include", "*", cwd=d2)
+        john.bup("backup", cwd=d1)
+        out = mary.bup("backup", cwd=d2).stdout
+        self.assertIn("dedup", out)
+        self.assertEqual(read(silo.path("MARY", d2, "g.bin")), payload)
+
+    def test_large_file(self):
+        silo, client = self.setup_tree()
+        big = os.path.join(self.data, "big.dat")
+        h = hashlib.sha256()
+        with open(big, "wb") as f:
+            for _ in range(40):
+                chunk = os.urandom(1 << 20)
+                h.update(chunk)
+                f.write(chunk)
+        client.bup("backup", cwd=self.data)
+        with open(silo.path("JOHN", self.data, "big.dat"), "rb") as f:
+            self.assertEqual(hashlib.sha256(f.read()).hexdigest(), h.hexdigest())
+
+    def test_many_files_pipelined(self):
+        silo, client = self.setup_tree()
+        for d in range(30):
+            for i in range(20):
+                write(os.path.join(self.data, "d%02d" % d, "f%02d.txt" % i), "file %d %d\n" % (d, i))
+        out = client.bup("backup", "--quiet", cwd=self.data).stdout
+        self.assertIn("600 files: 600 uploaded", out)
+        self.assertEqual(read(silo.path("JOHN", self.data, "d29", "f19.txt")), b"file 29 19\n")
+        out = client.bup("backup", "--quiet", cwd=self.data).stdout
+        self.assertIn("0 uploaded", out)
+        self.assertIn("600 unchanged", out)
+
+    def test_special_names(self):
+        silo, client = self.setup_tree()
+        names = ["with space.txt", "tab\there", "new\nline", "ünïcödé ✓.txt", "a.$2020-01-01-000000.txt"]
+        for n in names:
+            write(os.path.join(self.data, n), n)
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        for n in names:
+            self.assertEqual(read(os.path.join(dst, n)), n.encode())
+        # Persisted journal handles them too: restart, nothing re-sent.
+        silo.stop()
+        silo.start()
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("0 uploaded", out)
+
+    def test_type_change_file_to_directory(self):
+        silo, client = self.setup_tree()
+        p = os.path.join(self.data, "thing")
+        write(p, "i am a file")
+        client.bup("backup", cwd=self.data)
+        os.unlink(p)
+        write(os.path.join(p, "child.txt"), "now a dir")
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(read(os.path.join(dst, "thing", "child.txt")), b"now a dir")
+        self.assertEqual(len(versions(dst, "thing")), 1)
+
+    def test_backup_subdirectory_only(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "top.txt"), "top")
+        write(os.path.join(self.data, "sub", "s.txt"), "s")
+        client.bup("backup", cwd=self.data)
+        os.unlink(os.path.join(self.data, "top.txt"))
+        write(os.path.join(self.data, "sub", "s2.txt"), "s2")
+        client.bup("backup", os.path.join(self.data, "sub"))
+        dst = silo.path("JOHN", self.data)
+        # Only the subtree was compared: top.txt stays current.
+        self.assertIn("top.txt", listdir(dst))
+        self.assertIn("s2.txt", listdir(os.path.join(dst, "sub")))
+
+    def test_restart_keeps_index(self):
+        silo, client = self.setup_tree()
+        for i in range(10):
+            write(os.path.join(self.data, "f%d" % i), "content %d" % i)
+        client.bup("backup", cwd=self.data)
+        silo.stop()
+        silo.start()
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("10 unchanged", out)
+
+
+class TestRules(BupTestCase):
+    def test_global_and_local_ignores(self):
+        silo, client = self.setup_tree()
+        client.bup("ignore", "--global", "*.pdb")
+        client.bup("ignore", "build/", "*.tmp", cwd=self.data)
+        write(os.path.join(self.data, "a.txt"), "a")
+        write(os.path.join(self.data, "a.pdb"), "pdb")
+        write(os.path.join(self.data, "x.tmp"), "tmp")
+        write(os.path.join(self.data, "build", "out.o"), "o")
+        write(os.path.join(self.data, "src", "build.txt"), "file named build is fine")
+        # Nested config overrides the global ignore and adds its own.
+        nested = os.path.join(self.data, "symbols")
+        write(os.path.join(nested, "keep.pdb"), "keep")
+        write(os.path.join(nested, "notes.txt"), "notes")
+        client.bup("ignore", "!*.pdb", "*.txt", cwd=nested)
+        client.bup("backup", cwd=self.data)
+
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(listdir(dst), ["a.txt", "src", "symbols"])
+        self.assertEqual(listdir(os.path.join(dst, "symbols")), ["keep.pdb"])
+        self.assertEqual(listdir(os.path.join(dst, "src")), ["build.txt"])
+
+    def test_include_patterns(self):
+        silo = self.new_silo()
+        client = Client(self.base)
+        client.add_silo(silo)
+        client.bup("include", "docs", "*.md", cwd=self.data)
+        write(os.path.join(self.data, "docs", "deep", "x.bin"), "x")
+        write(os.path.join(self.data, "readme.md"), "md")
+        write(os.path.join(self.data, "other.txt"), "no")
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        self.assertTrue(os.path.exists(os.path.join(dst, "docs", "deep", "x.bin")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "readme.md")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "other.txt")))
+
+    def test_newly_ignored_file_moves_to_history(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "secret.key"), "k")
+        client.bup("backup", cwd=self.data)
+        client.bup("ignore", "*.key", cwd=self.data)
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        self.assertNotIn("secret.key", listdir(dst))
+        self.assertEqual(len(versions(dst, "secret")), 1)
+
+    def test_not_in_tree(self):
+        silo = self.new_silo()
+        client = Client(self.base)
+        client.add_silo(silo)
+        p = client.bup("backup", cwd=self.data, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not inside a backup tree", p.stderr)
+
+    def test_config_files(self):
+        silo, client = self.setup_tree()
+        client.bup("ignore", "*.pdb", cwd=self.data)
+        import json
+        with open(os.path.join(self.data, ".bup", "config.json")) as f:
+            cfg = json.load(f)
+        self.assertEqual(cfg["include"], ["*"])
+        self.assertEqual(cfg["ignore"], ["*.pdb"])
+        with open(os.path.join(client.home, ".bup", "config.json")) as f:
+            gcfg = json.load(f)
+        self.assertIn(self.data, gcfg["roots"])
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(client.home, ".bup", "config.json")).st_mode), 0o600)
+
+
+class TestFileTypes(BupTestCase):
+    def test_symlinks(self):
+        silo, client = self.setup_tree()
+        outside = os.path.join(self.base, "outside")
+        write(os.path.join(outside, "ext.txt"), "external content")
+        os.makedirs(os.path.join(outside, "extdir"))
+        write(os.path.join(self.data, "target.txt"), "t")
+        os.symlink("target.txt", os.path.join(self.data, "rel_link"))
+        os.symlink(os.path.join(self.data, "target.txt"), os.path.join(self.data, "abs_link"))
+        os.symlink(os.path.join(outside, "ext.txt"), os.path.join(self.data, "out_link"))
+        os.symlink(os.path.join(outside, "extdir"), os.path.join(self.data, "out_dir_link"))
+        os.makedirs(os.path.join(self.data, "realdir"))
+        os.symlink("realdir", os.path.join(self.data, "in_dir_link"))
+        os.symlink("nowhere", os.path.join(self.data, "dangling"))
+        client.bup("backup", cwd=self.data)
+
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(os.readlink(os.path.join(dst, "rel_link")), "target.txt")
+        self.assertEqual(os.readlink(os.path.join(dst, "abs_link")), "target.txt")  # made relative
+        self.assertEqual(read(os.path.join(dst, "abs_link")), b"t")
+        self.assertFalse(os.path.islink(os.path.join(dst, "out_link")))  # deep copied
+        self.assertEqual(read(os.path.join(dst, "out_link")), b"external content")
+        self.assertFalse(os.path.lexists(os.path.join(dst, "out_dir_link")))  # not followed
+        self.assertEqual(os.readlink(os.path.join(dst, "in_dir_link")), "realdir")
+        self.assertEqual(os.readlink(os.path.join(dst, "dangling")), "nowhere")
+
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("0 uploaded", out)
+
+    def test_special_files_skipped(self):
+        silo, client = self.setup_tree()
+        os.mkfifo(os.path.join(self.data, "fifo"))
+        with open(os.path.join(self.data, "sparse"), "wb") as f:
+            f.truncate(10 << 20)  # all hole
+        sock = socket.socket(socket.AF_UNIX)
+        sock.bind(os.path.join(self.data, "sock"))
+        write(os.path.join(self.data, "normal"), "n")
+        out = client.bup("backup", cwd=self.data).stdout
+        sock.close()
+        self.assertIn("skipped", out)
+        self.assertEqual(listdir(silo.path("JOHN", self.data)), ["normal"])
+
+
+class TestSilosAndSecurity(BupTestCase):
+    def test_wrong_password_rejected(self):
+        silo = self.new_silo()
+        client = Client(self.base)
+        p = client.add_silo(silo, password="wrong", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("login failed", p.stderr)
+        p = client.add_silo(silo, account="NOBODY", check=False)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_fingerprint_pinning(self):
+        silo = self.new_silo()
+        client = Client(self.base)
+        p = client.bup("silo", "add", "home", "127.0.0.1:%d" % silo.port, "--account", "JOHN",
+                       "--password-stdin", "--fingerprint", "SHA256:" + "00" * 32, input="pw-john\n", check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("mismatch", p.stderr)
+        client.bup("silo", "add", "home", "127.0.0.1:%d" % silo.port, "--account", "JOHN",
+                   "--password-stdin", "--fingerprint", silo.fingerprint(), input="pw-john\n")
+        client.bup("include", "*", cwd=self.data)
+        write(os.path.join(self.data, "x"), "x")
+
+        # The silo's certificate is replaced: the client refuses to talk to it.
+        silo.stop()
+        os.unlink(os.path.join(silo.home, ".bup", "silo_cert.pem"))
+        os.unlink(os.path.join(silo.home, ".bup", "silo_key.pem"))
+        silo.start()
+        p = client.bup("backup", cwd=self.data, check=False)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("fingerprint mismatch", p.stdout)
+
+    def test_protocol_version_mismatch(self):
+        silo = self.new_silo()
+        c = RawClient(silo.port)
+        t, payload = c.hello("JOHN", "pw-john", version=PROTOCOL_VERSION + 1)
+        self.assertEqual(t, 3)  # ERROR
+        code, msg = parse_error(payload)
+        self.assertEqual(code, 2)
+        self.assertIn("upgrade the silo", msg)
+        c.close()
+        c = RawClient(silo.port)
+        t, payload = c.hello("JOHN", "pw-john", os_id=2)  # Windows client
+        self.assertEqual(t, 3)
+        self.assertEqual(parse_error(payload)[0], 4)
+        c.close()
+        c = RawClient(silo.port)
+        t, _ = c.hello("JOHN", "pw-john")
+        self.assertEqual(t, 2)  # HELLO_OK
+        c.close()
+
+    def test_client_cannot_escape_its_account(self):
+        silo = self.new_silo()
+        c = RawClient(silo.port)
+        self.assertEqual(c.hello("JOHN", "pw-john")[0], 2)
+        # DIR_LIST for "/../../etc": rejected as a protocol error.
+        payload = struct.pack(">I", 1) + s32(b"/../../outside") + struct.pack(">qI", 0, 0)
+        c.send(10, payload)
+        t, payload = c.recv()
+        self.assertEqual(t, 3)
+        c.close()
+        self.assertFalse(os.path.exists(os.path.join(silo.root, "..", "outside")))
+        # A ".." entry name inside a listing is rejected individually.
+        c = RawClient(silo.port)
+        c.hello("JOHN", "pw-john")
+        entry = struct.pack(">B", 2) + s32(b"..") + struct.pack(">Qqq", 0, 0, 0) + s32(b"")
+        c.send(10, struct.pack(">I", 1) + s32(b"/x") + struct.pack(">qI", 0, 1) + entry)
+        t, payload = c.recv()
+        self.assertEqual(t, 11)
+        self.assertEqual(payload[-1], 6)  # ACT_REJECTED
+        c.close()
+
+    def test_client_cannot_overwrite_or_delete(self):
+        """Whatever the client sends, existing content is only ever renamed, never lost."""
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "doc.txt"), "precious")
+        client.bup("backup", cwd=self.data)
+        # Simulate ransomware: encrypt + delete everything, then back up.
+        write(os.path.join(self.data, "doc.txt"), "ENCRYPTED!")
+        client.bup("backup", cwd=self.data)
+        os.unlink(os.path.join(self.data, "doc.txt"))
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        contents = sorted(read(os.path.join(dst, n)) for n in listdir(dst))
+        self.assertEqual(contents, [b"ENCRYPTED!", b"precious"])
+
+    def test_multiple_silos_and_one_down(self):
+        a = self.new_silo("silo_a")
+        b = self.new_silo("silo_b")
+        client = Client(self.base)
+        client.add_silo(a, name="A")
+        client.add_silo(b, name="B")
+        client.bup("include", "*", cwd=self.data)
+        write(os.path.join(self.data, "f.txt"), "mirrored")
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("[A] backup complete", out)
+        self.assertIn("[B] backup complete", out)
+        self.assertEqual(read(a.path("JOHN", self.data, "f.txt")), b"mirrored")
+        self.assertEqual(read(b.path("JOHN", self.data, "f.txt")), b"mirrored")
+
+        b.stop()
+        write(os.path.join(self.data, "g.txt"), "only on A")
+        p = client.bup("backup", cwd=self.data, check=False)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("[A] backup complete", p.stdout)
+        self.assertIn("[B] BACKUP FAILED", p.stdout)
+        self.assertEqual(read(a.path("JOHN", self.data, "g.txt")), b"only on A")
+
+        out = client.bup("backup", "--silo", "A", cwd=self.data).stdout
+        self.assertNotIn("[B]", out)
+
+        st = client.bup("status", cwd=self.data, check=False)
+        self.assertIn("Silo 'A': last successful backup", st.stdout)
+        self.assertIn("FAILED", st.stdout)
+
+    def test_concurrent_clients(self):
+        silo = self.new_silo(accounts={"PC%d" % i: "pw%d" % i for i in range(4)})
+        clients = []
+        for i in range(4):
+            c = Client(self.base, "pc%d" % i)
+            c.add_silo(silo, account="PC%d" % i, password="pw%d" % i)
+            d = os.path.join(self.base, "pc%d_data" % i)
+            for j in range(40):
+                write(os.path.join(d, "f%d.txt" % j), "shared %d" % (j % 7) if j % 2 else os.urandom(5000))
+            c.bup("include", "*", cwd=d)
+            clients.append((c, d))
+        results = [None] * 4
+
+        def go(i):
+            c, d = clients[i]
+            results[i] = c.bup("backup", "--quiet", cwd=d, check=False)
+
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for i, r in enumerate(results):
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            c, d = clients[i]
+            for j in range(40):
+                self.assertEqual(read(silo.path("PC%d" % i, d, "f%d.txt" % j)), read(os.path.join(d, "f%d.txt" % j)))
+
+    def test_silo_admin_commands(self):
+        silo = self.new_silo()
+        out = run([SILO, "users"], env=silo.env).stdout
+        self.assertEqual(out.split(), ["JOHN"])
+        run([SILO, "deluser", "JOHN"], env=silo.env)
+        client = Client(self.base)
+        p = client.add_silo(silo, check=False)
+        self.assertNotEqual(p.returncode, 0)  # takes effect without restart
+
+
+class TestStatusAndCli(BupTestCase):
+    def test_status(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "a.txt"), "a")
+        st = client.bup("status", cwd=self.data, check=False)
+        self.assertIn("never backed up", st.stdout)
+        client.bup("backup", cwd=self.data)
+        st = client.bup("status", cwd=self.data)
+        self.assertIn("Up to date", st.stdout)
+        self.assertIn("last successful backup", st.stdout)
+        time.sleep(0.05)
+        write(os.path.join(self.data, "b.txt"), "b")
+        st = client.bup("status", cwd=self.data, check=False)
+        self.assertEqual(st.returncode, 3)
+        self.assertIn("b.txt", st.stdout)
+        self.assertNotIn("a.txt", st.stdout)
+        with open(os.path.join(self.data, ".bup", "bup.log")) as f:
+            log = f.read()
+        self.assertIn('"ok":true', log)
+
+    def test_backup_all(self):
+        silo = self.new_silo()
+        client = Client(self.base)
+        client.add_silo(silo)
+        d1 = os.path.join(self.base, "tree1")
+        d2 = os.path.join(self.base, "tree2")
+        write(os.path.join(d1, "x"), "1")
+        write(os.path.join(d2, "y"), "2")
+        nested = os.path.join(d1, "nested")
+        write(os.path.join(nested, "z"), "3")
+        client.bup("include", "*", cwd=d1)
+        client.bup("include", "*", cwd=d2)
+        client.bup("include", "*", cwd=nested)
+        out = client.bup("backup", "--all").stdout
+        self.assertEqual(out.count("Scanning"), 2, out)  # nested tree covered by tree1
+        self.assertEqual(read(silo.path("JOHN", d1, "nested", "z")), b"3")
+        self.assertEqual(read(silo.path("JOHN", d2, "y")), b"2")
+        roots = client.bup("roots").stdout.split()
+        self.assertEqual(sorted(roots), sorted([d1, d2, nested]))
+
+    def test_verbose_logs(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "a.txt"), "a")
+        client.bup("--verbose", "backup", cwd=self.data)
+        self.assertTrue(os.path.getsize(os.path.join(client.home, ".bup", "debug_bup.log")) > 0)
+        self.assertTrue(os.path.getsize(os.path.join(silo.home, ".bup", "debug_bup_silo.log")) > 0)
+
+    def test_silo_list_test_remove(self):
+        silo, client = self.setup_tree()
+        self.assertIn("home", client.bup("silo", "list").stdout)
+        self.assertIn("ok", client.bup("silo", "test").stdout)
+        client.bup("silo", "remove", "home")
+        p = client.bup("backup", cwd=self.data, check=False)
+        self.assertIn("no silos configured", p.stderr)
+
+    def test_version_flags(self):
+        self.assertIn("protocol %d" % PROTOCOL_VERSION, run([BUP, "--version"]).stdout)
+        self.assertIn("protocol %d" % PROTOCOL_VERSION, run([SILO, "--version"]).stdout)
+
+
+def main():
+    global BUP, SILO
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bup", required=True)
+    ap.add_argument("--silo", required=True)
+    args, rest = ap.parse_known_args()
+    BUP = os.path.abspath(args.bup)
+    SILO = os.path.abspath(args.silo)
+    unittest.main(argv=[sys.argv[0]] + rest)
+
+
+if __name__ == "__main__":
+    main()
