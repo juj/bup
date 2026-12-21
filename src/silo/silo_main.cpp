@@ -136,7 +136,8 @@ static int cmd_adduser(const std::string& config_path, std::vector<std::string>&
         return 1;
     }
     std::string pw, pw2;
-    if (!read_password("Password: ", from_stdin, &pw) || pw.empty()) {
+    std::string prompt = "Specify new password for user '" + user + "': ";
+    if (!read_password(prompt.c_str(), from_stdin, &pw) || pw.empty()) {
         fprintf(stderr, "bup_silo: no password given\n");
         return 1;
     }
