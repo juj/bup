@@ -5,10 +5,10 @@
 //   <root>/<ACCOUNT>/<absolute client path>/<file>     current backed-up files
 //   <root>/<ACCOUNT>/.../foo.$2026-12-21-120000.txt     previous versions
 //   <root>/<ACCOUNT>/.../somedir.$2026-12-21-120000     directories deleted on the client
-//   <root>/.bup_silo/objects/ab/<sha256>                 content store (one link per unique content)
-//   <root>/.bup_silo/index.journal                       metadata journal (see below)
-//   <root>/.bup_silo/tmp/                                uploads in progress
-//   <root>/.bup_silo/lock                                held while a bup_silo uses this root
+//   <root>/.bups/objects/ab/<sha256>                     content store (one link per unique content)
+//   <root>/.bups/index.journal                           metadata journal (see below)
+//   <root>/.bups/tmp/                                    uploads in progress
+//   <root>/.bups/lock                                    held while a bups uses this root
 //
 // Backed-up files are plain files, readable without bup. Every stored file is
 // made read-only (0444) and is never modified afterwards: a new version is a
@@ -105,5 +105,5 @@ size_t store_object_count(SiloStore* s);
 
 // Offline maintenance: deletes content-store objects no backup file links to
 // any more (after an administrator deleted old backups). Requires that no
-// bup_silo is running on the root.
+// bups is running on the root.
 bool store_gc(const std::string& root, uint64_t* removed, uint64_t* bytes, std::string* err);

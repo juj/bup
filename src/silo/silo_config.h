@@ -1,4 +1,4 @@
-// bup_silo configuration: ~/.bup/silo.json
+// bups configuration: ~/.bup/silo.json
 //
 // {
 //   "name":  "homesilo",                 // shown to clients

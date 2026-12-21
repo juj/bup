@@ -32,12 +32,12 @@ target_include_directories(bup_common PUBLIC src)
 target_compile_definitions(bup_common PUBLIC BUP_VERSION_STRING="${PROJECT_VERSION}")
 target_link_libraries(bup_common PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 
-add_library(bup_silo_lib STATIC
+add_library(bups_lib STATIC
   src/silo/store.cpp
   src/silo/silo_config.cpp
   src/silo/server.cpp
 )
-target_link_libraries(bup_silo_lib PUBLIC bup_common nlohmann_json::nlohmann_json)
+target_link_libraries(bups_lib PUBLIC bup_common nlohmann_json::nlohmann_json)
 
 add_library(bup_client_lib STATIC
   src/client/config.cpp
@@ -48,8 +48,8 @@ add_library(bup_client_lib STATIC
 )
 target_link_libraries(bup_client_lib PUBLIC bup_common nlohmann_json::nlohmann_json)
 
-add_executable(bup_silo src/silo/silo_main.cpp)
-target_link_libraries(bup_silo PRIVATE bup_silo_lib)
+add_executable(bups src/silo/bups_main.cpp)
+target_link_libraries(bups PRIVATE bups_lib)
 
 add_executable(bup src/client/client_main.cpp)
 target_link_libraries(bup PRIVATE bup_client_lib)
@@ -57,13 +57,13 @@ target_link_libraries(bup PRIVATE bup_client_lib)
 include(CTest)
 if(BUILD_TESTING)
   add_executable(bup_unit_tests test/unit_tests.cpp)
-  target_link_libraries(bup_unit_tests PRIVATE bup_silo_lib bup_client_lib)
+  target_link_libraries(bup_unit_tests PRIVATE bups_lib bup_client_lib)
   add_test(NAME unit_tests COMMAND bup_unit_tests)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
     add_test(NAME integration_tests
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/integration_test.py
-              --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bup_silo>)
+              --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
   endif()
 endif()

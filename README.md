@@ -1,16 +1,16 @@
 # bup — personal networked backup
 
 `bup` continuously backs up selected directory trees from client machines to
-one or more **silos** (machines running `bup_silo`). Silos keep every version
+one or more **silos** (machines running `bups`). Silos keep every version
 of every file as plain, read-only files that you can browse without bup.
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the full specification.
 
 This repository contains, for Linux:
 
-| Program    | Role |
-|------------|------|
-| `bup_silo` | silo server daemon plus administration commands |
-| `bup`      | command line client: choose what to back up, run backups, show status |
+| Program | Role |
+|---------|------|
+| `bups`  | silo server daemon plus administration commands |
+| `bup`   | command line client: choose what to back up, run backups, show status |
 
 The tray UI (`bup_ui`) and Windows/macOS support are not implemented yet.
 
@@ -24,7 +24,7 @@ sudo apt install g++ cmake ninja-build libssl-dev nlohmann-json3-dev
 
 ```sh
 cmake -S . -B build -G Ninja
-ninja -C build                 # -> build/bup, build/bup_silo
+ninja -C build                 # -> build/bup, build/bups
 cd build && ctest --output-on-failure
 ```
 
@@ -33,10 +33,10 @@ cd build && ctest --output-on-failure
 On the silo machine:
 
 ```sh
-bup_silo init /srv/bup --name homesilo  # writes ~/.bup/silo.json and a TLS certificate
-bup_silo adduser JOHN                   # one account per client machine (asks for a password)
-bup_silo serve                          # listens on port 47474
-bup_silo fingerprint                    # note this to verify the silo from clients
+bups init /srv/bup --name homesilo  # writes ~/.bup/silo.json and a TLS certificate
+bups adduser JOHN                   # one account per client machine (asks for a password)
+bups serve                          # listens on port 47474
+bups fingerprint                    # note this to verify the silo from clients
 ```
 
 On each client:
@@ -52,7 +52,7 @@ bup backup --all                        # back up every tree registered with 'bu
 bup status                              # last backup per silo, files changed since
 ```
 
-To run the silo as a service, create `/etc/systemd/system/bup_silo.service`:
+To run the silo as a service, create `/etc/systemd/system/bups.service`:
 
 ```ini
 [Unit]
@@ -61,7 +61,7 @@ After=network-online.target
 
 [Service]
 User=bup
-ExecStart=/usr/local/bin/bup_silo serve
+ExecStart=/usr/local/bin/bups serve
 Restart=on-failure
 
 [Install]
@@ -69,7 +69,7 @@ WantedBy=multi-user.target
 ```
 
 Run either program with `--verbose` to write a debug log to `~/.bup/debug_bup.log`
-or `~/.bup/debug_bup_silo.log`. Run `bup --help` or `bup_silo --help` for the
+or `~/.bup/debug_bups.log`. Run `bup --help` or `bups --help` for the
 full list of commands.
 
 ## Choosing what to back up
@@ -102,7 +102,7 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
 /srv/bup/JOHN/home/john/projects/foo.txt                    current version
 /srv/bup/JOHN/home/john/projects/foo.$2026-12-20-093000.txt previous version (named by its mtime)
 /srv/bup/JOHN/home/john/projects/olddir.$2026-12-21-120000  directory deleted on the client
-/srv/bup/.bup_silo/                                         bup's own metadata
+/srv/bup/.bups/                                             bup's own metadata
 ```
 
 * All stored files are read-only (0444) and are never modified. A changed
@@ -110,14 +110,14 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   counter is added (`foo.$…-1.txt`).
 * Clients can only upload. Nothing a client sends can delete or overwrite
   data on the silo. Deleting old versions is an administrator task done
-  directly on the silo filesystem; `bup_silo gc` (with the server stopped)
+  directly on the silo filesystem; `bups gc` (with the server stopped)
   then frees content that no backup file references any more.
 * Identical content is stored once, across all files and all clients. The
-  content store `.bup_silo/objects/` holds one copy per SHA-256. Each backup
+  content store `.bups/objects/` holds one copy per SHA-256. Each backup
   file is placed as a reflink (btrfs/xfs), a hardlink, or a full copy as a
   last resort. On btrfs, the silo also turns on transparent compression for
   its root.
-* `.bup_silo/index.journal` records the current tree: path, size,
+* `.bups/index.journal` records the current tree: path, size,
   timestamps, and SHA-256. It is append-only and compacted at startup.
 
 ## Protocol
@@ -175,4 +175,4 @@ serves each client from its own thread, sharing one locked in-memory index.
   clients, `status`, `--all`, and the debug logs.
 
 Run it directly with
-`python3 test/integration_test.py --bup build/bup --silo build/bup_silo`.
+`python3 test/integration_test.py --bup build/bup --silo build/bups`.

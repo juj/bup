@@ -546,7 +546,7 @@ static int silo_add(std::vector<std::string>& args)
         }
     } else {
         printf("Silo %s:%u presents certificate %s\n", host.c_str(), port, fp.c_str());
-        printf("Compare it with the output of 'bup_silo fingerprint' on the silo.\n");
+        printf("Compare it with the output of 'bups fingerprint' on the silo.\n");
         if (!yes && !ask_yes("Trust this silo?")) {
             fprintf(stderr, "bup: not trusted, silo not added\n");
             return 1;

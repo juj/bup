@@ -1,4 +1,4 @@
-// bup_silo: the backup silo server daemon and its administration commands.
+// bups: the backup silo server daemon and its administration commands.
 #include "common/log.h"
 #include "common/tls.h"
 #include "common/util.h"
@@ -25,7 +25,7 @@ static void on_signal(int) { g_stop = true; }
 static void usage()
 {
     printf(
-        "usage: bup_silo [--verbose] [--config FILE] <command> [args]\n"
+        "usage: bups [--verbose] [--config FILE] <command> [args]\n"
         "\n"
         "commands:\n"
         "  init <root> [--name NAME] [--port PORT]   create the silo configuration and TLS certificate\n"
@@ -39,7 +39,7 @@ static void usage()
         "\n"
         "options:\n"
         "  --config FILE   configuration file (default ~/.bup/silo.json)\n"
-        "  --verbose       write a debug log to ~/.bup/debug_bup_silo.log\n"
+        "  --verbose       write a debug log to ~/.bup/debug_bups.log\n"
         "  --version       print version information\n"
         "\n"
         "Accounts are the clients' machine names: backups of account JOHN live in <root>/JOHN/.\n");
@@ -80,7 +80,7 @@ static int cmd_init(const std::string& config_path, std::vector<std::string>& ar
     take_opt(args, "--name", &name);
     bool have_port = take_opt(args, "--port", &port_s);
     if (args.size() != 1) {
-        fprintf(stderr, "usage: bup_silo init <root> [--name NAME] [--port PORT]\n");
+        fprintf(stderr, "usage: bups init <root> [--name NAME] [--port PORT]\n");
         return 2;
     }
     SiloConfig cfg;
@@ -97,23 +97,23 @@ static int cmd_init(const std::string& config_path, std::vector<std::string>& ar
     cfg.root = normalize_path(args[0]);
     if (have_port) cfg.port = (uint16_t)atoi(port_s.c_str());
     if (!make_dirs(cfg.root, 0755)) {
-        fprintf(stderr, "bup_silo: cannot create %s: %s\n", cfg.root.c_str(), errno_str().c_str());
+        fprintf(stderr, "bups: cannot create %s: %s\n", cfg.root.c_str(), errno_str().c_str());
         return 1;
     }
     if (!save_silo_config(cfg, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     if (access(cfg.cert.c_str(), R_OK) != 0) {
         make_dirs(path_dirname(cfg.cert), 0700);
         if (!generate_self_signed_cert(cfg.cert, cfg.key, cfg.name, &err)) {
-            fprintf(stderr, "bup_silo: %s\n", err.c_str());
+            fprintf(stderr, "bups: %s\n", err.c_str());
             return 1;
         }
     }
     printf("silo '%s' configured: root %s, port %u\n", cfg.name.c_str(), cfg.root.c_str(), cfg.port);
     printf("certificate fingerprint: %s\n", cert_file_fingerprint(cfg.cert).c_str());
-    printf("next: add an account per client machine with 'bup_silo adduser <machine-name>'\n");
+    printf("next: add an account per client machine with 'bups adduser <machine-name>'\n");
     return 0;
 }
 
@@ -121,37 +121,37 @@ static int cmd_adduser(const std::string& config_path, std::vector<std::string>&
 {
     bool from_stdin = take_flag(args, "--password-stdin");
     if (args.size() != 1) {
-        fprintf(stderr, "usage: bup_silo adduser <account> [--password-stdin]\n");
+        fprintf(stderr, "usage: bups adduser <account> [--password-stdin]\n");
         return 2;
     }
     const std::string& user = args[0];
     if (!valid_account_name(user)) {
-        fprintf(stderr, "bup_silo: invalid account name '%s' (use letters, digits, '_', '-', '.')\n", user.c_str());
+        fprintf(stderr, "bups: invalid account name '%s' (use letters, digits, '_', '-', '.')\n", user.c_str());
         return 2;
     }
     SiloConfig cfg;
     std::string err;
     if (!load_silo_config(config_path, &cfg, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     std::string pw, pw2;
     std::string prompt = "Specify new password for user '" + user + "': ";
     if (!read_password(prompt.c_str(), from_stdin, &pw) || pw.empty()) {
-        fprintf(stderr, "bup_silo: no password given\n");
+        fprintf(stderr, "bups: no password given\n");
         return 1;
     }
     if (!from_stdin) {
         read_password("Repeat password: ", false, &pw2);
         if (pw != pw2) {
-            fprintf(stderr, "bup_silo: passwords do not match\n");
+            fprintf(stderr, "bups: passwords do not match\n");
             return 1;
         }
     }
     bool existed = cfg.users.count(user) > 0;
     silo_set_password(&cfg, user, pw);
     if (!save_silo_config(cfg, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     printf("account '%s' %s; its backups will be stored in %s/%s\n", user.c_str(), existed ? "updated" : "added",
@@ -162,21 +162,21 @@ static int cmd_adduser(const std::string& config_path, std::vector<std::string>&
 static int cmd_deluser(const std::string& config_path, std::vector<std::string>& args)
 {
     if (args.size() != 1) {
-        fprintf(stderr, "usage: bup_silo deluser <account>\n");
+        fprintf(stderr, "usage: bups deluser <account>\n");
         return 2;
     }
     SiloConfig cfg;
     std::string err;
     if (!load_silo_config(config_path, &cfg, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     if (!cfg.users.erase(args[0])) {
-        fprintf(stderr, "bup_silo: no account '%s'\n", args[0].c_str());
+        fprintf(stderr, "bups: no account '%s'\n", args[0].c_str());
         return 1;
     }
     if (!save_silo_config(cfg, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     printf("account '%s' removed (backups in %s/%s were not touched)\n", args[0].c_str(), cfg.root.c_str(),
@@ -196,10 +196,10 @@ int main(int argc, char** argv)
         return 0;
     }
     if (take_flag(args, "--version")) {
-        printf("bup_silo %s (protocol %u)\n", BUP_VERSION_STRING, BUP_PROTOCOL_VERSION);
+        printf("bups %s (protocol %u)\n", BUP_VERSION_STRING, BUP_PROTOCOL_VERSION);
         return 0;
     }
-    log_init("bup_silo", verbose);
+    log_init("bups", verbose);
     signal(SIGPIPE, SIG_IGN);
 
     std::string cmd = args.empty() ? "serve" : args[0];
@@ -215,7 +215,7 @@ int main(int argc, char** argv)
         SiloConfig cfg;
         std::string err;
         if (!load_silo_config(config_path, &cfg, &err)) {
-            fprintf(stderr, "bup_silo: %s\n", err.c_str());
+            fprintf(stderr, "bups: %s\n", err.c_str());
             return 1;
         }
         for (auto& kv : cfg.users) printf("%s\n", kv.first.c_str());
@@ -223,12 +223,12 @@ int main(int argc, char** argv)
         SiloConfig cfg;
         std::string err;
         if (!load_silo_config(config_path, &cfg, &err)) {
-            fprintf(stderr, "bup_silo: %s\n", err.c_str());
+            fprintf(stderr, "bups: %s\n", err.c_str());
             return 1;
         }
         std::string fp = cert_file_fingerprint(cfg.cert);
         if (fp.empty()) {
-            fprintf(stderr, "bup_silo: no certificate at %s\n", cfg.cert.c_str());
+            fprintf(stderr, "bups: no certificate at %s\n", cfg.cert.c_str());
             return 1;
         }
         printf("%s\n", fp.c_str());
@@ -237,7 +237,7 @@ int main(int argc, char** argv)
         std::string err;
         uint64_t removed, bytes;
         if (!load_silo_config(config_path, &cfg, &err) || !store_gc(cfg.root, &removed, &bytes, &err)) {
-            fprintf(stderr, "bup_silo: %s\n", err.c_str());
+            fprintf(stderr, "bups: %s\n", err.c_str());
             return 1;
         }
         printf("removed %llu unreferenced objects (%s)\n", (unsigned long long)removed, human_bytes(bytes).c_str());
@@ -249,7 +249,7 @@ int main(int argc, char** argv)
         if (take_opt(args, "--port-file", &v)) opt.port_file = v;
         if (take_opt(args, "--idle-timeout", &v)) opt.idle_timeout_ms = atoi(v.c_str()) * 1000;
         if (!args.empty()) {
-            fprintf(stderr, "bup_silo: unexpected argument '%s'\n", args[0].c_str());
+            fprintf(stderr, "bups: unexpected argument '%s'\n", args[0].c_str());
             return 2;
         }
         struct sigaction sa;
@@ -259,7 +259,7 @@ int main(int argc, char** argv)
         sigaction(SIGTERM, &sa, nullptr);
         rc = run_server(opt, &g_stop);
     } else {
-        fprintf(stderr, "bup_silo: unknown command '%s'\n\n", cmd.c_str());
+        fprintf(stderr, "bups: unknown command '%s'\n\n", cmd.c_str());
         usage();
         rc = 2;
     }

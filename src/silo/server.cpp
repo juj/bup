@@ -136,7 +136,7 @@ static std::string handshake_hello(ServerShared* sh, Conn* c)
         send_error(c, ERR_OS, "this silo runs on Linux and accepts only Linux clients");
         return "";
     }
-    // Re-read the account list on every login so 'bup_silo adduser' takes
+    // Re-read the account list on every login so 'bups adduser' takes
     // effect without a restart.
     SiloConfig cfg;
     std::string err;
@@ -328,25 +328,25 @@ int run_server(const ServerOptions& opt, std::atomic<bool>* stop)
     SiloConfig cfg;
     std::string err;
     if (!load_silo_config(opt.config_path, &cfg, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     if (access(cfg.cert.c_str(), R_OK) != 0 || access(cfg.key.c_str(), R_OK) != 0) {
         say("generating TLS certificate %s", cfg.cert.c_str());
         make_dirs(path_dirname(cfg.cert), 0700);
         if (!generate_self_signed_cert(cfg.cert, cfg.key, cfg.name, &err)) {
-            fprintf(stderr, "bup_silo: %s\n", err.c_str());
+            fprintf(stderr, "bups: %s\n", err.c_str());
             return 1;
         }
     }
     SSL_CTX* ctx = tls_server_ctx(cfg.cert, cfg.key, &err);
     if (!ctx) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
     SiloStore* store = new SiloStore();
     if (!store_open(store, cfg.root, &err)) {
-        fprintf(stderr, "bup_silo: %s\n", err.c_str());
+        fprintf(stderr, "bups: %s\n", err.c_str());
         SSL_CTX_free(ctx);
         delete store;
         return 1;
@@ -354,7 +354,7 @@ int run_server(const ServerOptions& opt, std::atomic<bool>* stop)
     uint16_t port = opt.port_override >= 0 ? (uint16_t)opt.port_override : cfg.port;
     int lfd = tcp_listen(cfg.bind, port, &err);
     if (lfd < 0) {
-        fprintf(stderr, "bup_silo: cannot listen on port %u: %s\n", port, err.c_str());
+        fprintf(stderr, "bups: cannot listen on port %u: %s\n", port, err.c_str());
         store_close(store);
         SSL_CTX_free(ctx);
         delete store;

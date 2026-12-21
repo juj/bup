@@ -513,7 +513,7 @@ static bool lock_root(const std::string& meta_dir, int* fd_out, std::string* err
         return false;
     }
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        *err = "silo root is in use by another bup_silo process (" + lock + ")";
+        *err = "silo root is in use by another bups process (" + lock + ")";
         close(fd);
         return false;
     }
@@ -524,7 +524,7 @@ static bool lock_root(const std::string& meta_dir, int* fd_out, std::string* err
 bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
 {
     s->root = normalize_path(root_in);
-    s->meta_dir = s->root + "/.bup_silo";
+    s->meta_dir = s->root + "/.bups";
     s->objects_dir = s->meta_dir + "/objects";
     s->tmp_dir = s->meta_dir + "/tmp";
     s->journal_path = s->meta_dir + "/index.journal";
@@ -829,7 +829,7 @@ size_t store_object_count(SiloStore* s)
 
 bool store_gc(const std::string& root, uint64_t* removed, uint64_t* bytes, std::string* err)
 {
-    std::string meta_dir = normalize_path(root) + "/.bup_silo";
+    std::string meta_dir = normalize_path(root) + "/.bups";
     std::string objects_dir = meta_dir + "/objects";
     int lock_fd;
     if (!lock_root(meta_dir, &lock_fd, err)) return false;

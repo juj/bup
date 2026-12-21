@@ -7,13 +7,13 @@ Design principles
 
 The core idea with bup is that users should only need to *set up* backups once, and not need to manually remember to *make* backups. Bup operates in a Dropbox/Time capsule -like fashion, continuously backing up the directories that the user has specified, in an intelligent manner to conserve disk space. Backups are made automatically at a cadence, for example every day after the system is detected to be idle for N hours.
 
-Backups are made onto one or more *silo*s, which is another PC, either on LAN, or on a remote location - a network-accessible "personal cloud" location. A silo is a system that runs the `bup_silo{.exe}` persistent server daemon software.
+Backups are made onto one or more *silo*s, which is another PC, either on LAN, or on a remote location - a network-accessible "personal cloud" location. A silo is a system that runs the `bups{.exe}` persistent server daemon software.
 
 A bup client can set up connections to multiple remote silos, in order to mirror copies of backups over to multiple sites. (e.g. one at home, and another elsewhere, to avoid danger of a local fire) By default, all files are backed up over to all connected silos.
 
 Backups are always made in a version history preserving manner. I.e. when a modified local file is backed up to a silo, the old copy of that file is renamed to another name, so that the user can readily recover old copies of files. This helps fend off against crypto-ransomware attacks.
 
-In a silo, backups are preserved in the local filesystem (using e.g. filesystem immutable/read-only bits), and not e.g. a database, so that recovering backups will be as easy as natively reading the hard drive. If the filesystem natively supports compression (NTFS or BTRFS or otherwise), bup_silo will compress files to improve disk space usage.
+In a silo, backups are preserved in the local filesystem (using e.g. filesystem immutable/read-only bits), and not e.g. a database, so that recovering backups will be as easy as natively reading the hard drive. If the filesystem natively supports compression (NTFS or BTRFS or otherwise), bups will compress files to improve disk space usage.
 
 Setting up backups and the `bup` Command Line Client
 ====================================================
@@ -88,7 +88,7 @@ Similarly, if the user deletes a directory `somedir` on the client, the director
 
 The file hash based uploading means that some of these files may be hardlinks (e.g. BTRFS copy-on-write duplicates). If the silo host filesystem does not support hardlinks, symlinks, or as last resort, deep copies are used.
 
-All written files in a silo are always immutable, so hardlinks can provide the guarantee that multiple references to a same file will not change the contents. This requires that a `bup_silo{.exe}` server needs to save a database of its file SHA256 hashes. (rely on the BTRFS filesystem providing that automatically)
+All written files in a silo are always immutable, so hardlinks can provide the guarantee that multiple references to a same file will not change the contents. This requires that a `bups{.exe}` server needs to save a database of its file SHA256 hashes. (rely on the BTRFS filesystem providing that automatically)
 
 User interface and usability polish
 ===================================
@@ -114,4 +114,4 @@ A Linux client is only allowed to connect to a Linux silo, so that the filesyste
 Development
 ===========
 
-A developer log of operations is saved in `~/.bup/debug_{tool}.log`. Launching any of the bup commands with `bup --verbose` (or `bup_silo --verbose` -> `~/.bup/debug_bup_silo.log`) will output debug log into the respective log file, to help troubleshooting issues later.
+A developer log of operations is saved in `~/.bup/debug_{tool}.log`. Launching any of the bup commands with `bup --verbose` (or `bups --verbose` -> `~/.bup/debug_bups.log`) will output debug log into the respective log file, to help troubleshooting issues later.

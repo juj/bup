@@ -141,7 +141,7 @@ TEST(escaping)
     CHECK_STR(escape_component("normal name.txt"), "normal name.txt");
     CHECK(valid_account_name("JOHN"));
     CHECK(valid_account_name("my-pc.lan"));
-    CHECK(!valid_account_name(".bup_silo"));
+    CHECK(!valid_account_name(".bups"));
     CHECK(!valid_account_name("a/b"));
     CHECK(!valid_account_name(""));
     std::string s = "a b%c\td\n";

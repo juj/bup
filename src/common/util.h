@@ -1,4 +1,4 @@
-// Small helpers shared between the bup client and bup_silo server.
+// Small helpers shared between the bup client and bups server.
 #pragma once
 
 #include <stdint.h>

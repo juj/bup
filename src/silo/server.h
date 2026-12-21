@@ -1,4 +1,4 @@
-// bup_silo network server.
+// bups network server.
 #pragma once
 
 #include <signal.h>

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""End-to-end tests for bup and bup_silo.
+"""End-to-end tests for bup and bups.
 
-Starts real bup_silo servers on ephemeral ports and drives the real bup
+Starts real bups servers on ephemeral ports and drives the real bup
 client against them. Every test gets its own temporary HOME directories for
 the silo and the client(s), so nothing touches the user's configuration.
 
-usage: integration_test.py --bup build/bup --silo build/bup_silo [-v] [unittest args]
+usage: integration_test.py --bup build/bup --silo build/bups [-v] [unittest args]
 """
 
 import argparse
@@ -33,7 +33,7 @@ MAGIC = 0x42555031
 # helpers
 
 class Silo:
-    """A bup_silo process with its own HOME and root."""
+    """A bups process with its own HOME and root."""
 
     def __init__(self, base, name="silo", accounts=None):
         self.home = os.path.join(base, name + "_home")
@@ -63,9 +63,9 @@ class Silo:
                     self.port = int(f.read())
                 return self
             if self.proc.poll() is not None:
-                raise RuntimeError("bup_silo exited: " + self.output())
+                raise RuntimeError("bups exited: " + self.output())
             time.sleep(0.05)
-        raise RuntimeError("bup_silo did not start")
+        raise RuntimeError("bups did not start")
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -336,7 +336,7 @@ class TestBackup(BupTestCase):
         self.assertEqual(len(versions(dst, "a")), 1)  # old name kept as history
         # One content object in the store.
         objects = []
-        for r, _, files in os.walk(os.path.join(silo.root, ".bup_silo", "objects")):
+        for r, _, files in os.walk(os.path.join(silo.root, ".bups", "objects")):
             objects += files
         self.assertEqual(len(objects), 1)
         # On hardlink-capable filesystems the copies share one inode.
@@ -747,7 +747,7 @@ class TestStatusAndCli(BupTestCase):
         write(os.path.join(self.data, "a.txt"), "a")
         client.bup("--verbose", "backup", cwd=self.data)
         self.assertTrue(os.path.getsize(os.path.join(client.home, ".bup", "debug_bup.log")) > 0)
-        self.assertTrue(os.path.getsize(os.path.join(silo.home, ".bup", "debug_bup_silo.log")) > 0)
+        self.assertTrue(os.path.getsize(os.path.join(silo.home, ".bup", "debug_bups.log")) > 0)
 
     def test_silo_list_test_remove(self):
         silo, client = self.setup_tree()

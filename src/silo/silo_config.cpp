@@ -21,7 +21,7 @@ bool load_silo_config(const std::string& path, SiloConfig* cfg, std::string* err
 {
     std::string text;
     if (!read_whole_file(path, &text)) {
-        *err = "cannot read " + path + " (run 'bup_silo init <root>' first)";
+        *err = "cannot read " + path + " (run 'bups init <root>' first)";
         return false;
     }
     try {
