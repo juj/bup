@@ -360,6 +360,44 @@ TEST(wire_version_mismatch_detected)
     CHECK(d.protocol == BUP_PROTOCOL_VERSION + 1);
 }
 
+TEST(wire_hello_case_sensitivity)
+{
+    for (bool sensitive : {false, true}) {
+        HelloMsg h, d;
+        h.case_sensitive = sensitive;
+        d.case_sensitive = !sensitive;
+        CHECK(decode(encode(h), &d));
+        CHECK(d.case_sensitive == sensitive);
+    }
+}
+
+TEST(unreadable_files_are_not_missing_files)
+{
+    TempDir t;
+    DirConfig dc;
+    std::string err;
+    CHECK(load_dir_config(t.path, &dc, &err));  // missing: empty config
+    CHECK(make_dirs(t.path + "/.bup/config.json"));  // a directory cannot be read as a file
+    CHECK(!load_dir_config(t.path, &dc, &err));
+    CHECK(err.find("cannot read") == 0);
+    CHECK(make_dirs(t.path + "/silo/.bups/index.journal"));
+    SiloStore s;
+    CHECK(!store_open(&s, t.path + "/silo", &err));
+    store_close(&s);
+}
+
+TEST(store_detects_case_sensitivity)
+{
+    TempDir t;
+    SiloStore s;
+    std::string err;
+    CHECK(store_open(&s, t.path, &err));
+    int fd = os_open_write(t.path + "/Probe", true, 0644);
+    os_close(fd);
+    CHECK(s.case_sensitive == !os_exists(t.path + "/pROBE"));
+    store_close(&s);
+}
+
 // ---- rules ------------------------------------------------------------------
 
 TEST(glob)

@@ -396,6 +396,13 @@ double monotonic_seconds()
 bool read_whole_file(const std::string& path, std::string* out)
 {
     int fd = os_open_read(path, true);
+#ifdef _WIN32
+    // Opening can fail for a moment while another process replaces the file.
+    for (int i = 0; i < 10 && fd < 0 && (errno == EACCES || errno == EBUSY); i++) {
+        os_sleep_ms(10);
+        fd = os_open_read(path, true);
+    }
+#endif
     if (fd < 0) return false;
     out->clear();
     char buf[65536];

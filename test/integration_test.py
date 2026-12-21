@@ -29,10 +29,8 @@ import unittest
 
 BUP = None
 SILO = None
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 WINDOWS = os.name == "nt"
-OS_ID = 2 if WINDOWS else 1        # must match the silo's
-OTHER_OS_ID = 1 if WINDOWS else 2
 MAGIC = 0x42555031
 
 
@@ -199,8 +197,8 @@ class RawClient:
         self.buf = self.buf[5 + n:]
         return t, payload
 
-    def hello(self, user, password, version=PROTOCOL_VERSION, os_id=OS_ID):
-        payload = struct.pack(">IIB", MAGIC, version, os_id) + s32(user.encode()) + s32(password.encode()) + s32(b"test")
+    def hello(self, user, password, version=PROTOCOL_VERSION, case_sensitive=False):
+        payload = struct.pack(">IIB", MAGIC, version, case_sensitive) + s32(user.encode()) + s32(password.encode()) + s32(b"test")
         self.send(1, payload)
         return self.recv()
 
@@ -706,14 +704,23 @@ class TestSilosAndSecurity(BupTestCase):
         self.assertEqual(code, 2)
         self.assertIn("upgrade the silo", msg)
         c.close()
+
+    def test_case_sensitivity(self):
+        silo = self.new_silo()
+        # Clients with case insensitive file names (Windows, macOS) can use any silo.
         c = RawClient(silo.port)
-        t, payload = c.hello("JOHN", "pw-john", os_id=OTHER_OS_ID)
-        self.assertEqual(t, 3)
-        self.assertEqual(parse_error(payload)[0], 4)
+        self.assertEqual(c.hello("JOHN", "pw-john", case_sensitive=False)[0], 2)  # HELLO_OK
         c.close()
+        # The others need a silo that can tell "Foo" and "foo" apart.
+        silo_is_sensitive = not os.path.exists(os.path.join(silo.root, ".BUPS"))
         c = RawClient(silo.port)
-        t, _ = c.hello("JOHN", "pw-john")
-        self.assertEqual(t, 2)  # HELLO_OK
+        t, payload = c.hello("JOHN", "pw-john", case_sensitive=True)
+        if silo_is_sensitive:
+            self.assertEqual(t, 2)
+        else:
+            self.assertEqual(t, 3)
+            self.assertEqual(parse_error(payload), (4, "This silo runs on a case insensitive filesystem and this "
+                                                       "client has a case sensitive filesystem."))
         c.close()
 
     def test_client_cannot_escape_its_account(self):

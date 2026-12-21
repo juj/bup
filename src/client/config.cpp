@@ -28,6 +28,12 @@ static bool parse_file(const std::string& path, json* j, bool* exists, std::stri
     std::string text;
     *exists = read_whole_file(path, &text);
     if (!*exists) {
+        std::string why = errno_str();
+        if (os_exists(path)) {
+            // Not the same as missing: saving would then wipe what is in there.
+            *err = "cannot read " + native_path(path) + ": " + why;
+            return false;
+        }
         *j = json::object();
         return true;
     }

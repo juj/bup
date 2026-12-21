@@ -109,7 +109,7 @@ Operating system compatibility
 
 If a client asks to upload a file that has a character in a path that the silo filesystem does not support, then simply escape that character with a `_` character. (e.g. `:` and `\` and `/` may need special handling)
 
-A Linux client is only allowed to connect to a Linux silo, so that the filesystem case sensitivity is not a problem.
+A client with a case sensitive filesystem (Linux) is not allowed to connect to a silo that runs on a case insensitive filesystem (Windows, macOS). Windows and macOS clients can connect to any silo.
 
 Development
 ===========

@@ -87,6 +87,7 @@ struct SiloStore {
     FILE* journal = nullptr;
     int lock_fd = -1;
     uint64_t tmp_counter = 0;
+    bool case_sensitive = false;  // can "Foo" and "foo" be two files below the root?
     const char* compression = nullptr;  // file system name when transparent compression is on
     StoreStats stats;
 };

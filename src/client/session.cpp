@@ -98,11 +98,6 @@ static bool hello(Conn* c, const SiloEntry& silo, std::string* silo_name, std::s
                (ok.protocol > BUP_PROTOCOL_VERSION ? "client" : "silo");
         return false;
     }
-    if (ok.os != BUP_LOCAL_OS) {
-        *err = std::string("a ") + os_name(BUP_LOCAL_OS) + " client can only back up to a " + os_name(BUP_LOCAL_OS) +
-               " silo; this one runs on " + os_name(ok.os);
-        return false;
-    }
     *silo_name = ok.silo_name;
     return true;
 }

@@ -5,7 +5,7 @@
 // Integers are big endian; strings are u32 length + raw bytes.
 //
 // Session flow (client -> silo unless noted):
-//   HELLO            -> HELLO_OK | ERROR      (protocol version + OS + login)
+//   HELLO            -> HELLO_OK | ERROR      (protocol version + case sensitivity + login)
 //   DIR_LIST*        -> DIR_RESULT            (batched directory listing)
 //   HASHES*          -> HASH_RESULT           (SHA-256 of files the silo asked about)
 //   UPLOAD_BEGIN, UPLOAD_DATA*, UPLOAD_END -> UPLOAD_RESULT
@@ -23,20 +23,19 @@
 
 static const uint32_t BUP_MAGIC = 0x42555031;  // "BUP1"
 // Bump whenever the wire format changes. Client and silo must match exactly.
-static const uint32_t BUP_PROTOCOL_VERSION = 1;
+static const uint32_t BUP_PROTOCOL_VERSION = 2;
 static const uint16_t BUP_DEFAULT_PORT = 47474;
 static const uint32_t BUP_MAX_FRAME = 64u << 20;
 static const uint32_t BUP_UPLOAD_CHUNK = 256u << 10;
 
-enum OsId : uint8_t { OS_LINUX = 1, OS_WINDOWS = 2, OS_MACOS = 3 };
-// Clients and silos must run the same OS, so that both agree on file name
-// rules (case sensitivity, reserved characters).
-#ifdef _WIN32
-static const uint8_t BUP_LOCAL_OS = OS_WINDOWS;
+// Can "Foo" and "foo" be two different files on this client? If so, only a
+// silo on a case sensitive filesystem can hold its backups; the silo checks
+// that at login. Clients on Windows and macOS can use any silo.
+#if defined(_WIN32) || defined(__APPLE__)
+static const bool BUP_CLIENT_CASE_SENSITIVE = false;
 #else
-static const uint8_t BUP_LOCAL_OS = OS_LINUX;
+static const bool BUP_CLIENT_CASE_SENSITIVE = true;
 #endif
-const char* os_name(uint8_t os);
 
 enum MsgType : uint8_t {
     MSG_HELLO = 1,
@@ -58,7 +57,7 @@ enum ErrorCode : uint32_t {
     ERR_PROTOCOL = 1,
     ERR_VERSION = 2,
     ERR_AUTH = 3,
-    ERR_OS = 4,
+    ERR_CASE_SENSITIVITY = 4,
     ERR_INTERNAL = 5,
     ERR_BAD_REQUEST = 6,
 };
@@ -114,7 +113,7 @@ struct Reader {
 struct HelloMsg {
     uint32_t magic = BUP_MAGIC;
     uint32_t protocol = BUP_PROTOCOL_VERSION;
-    uint8_t os = BUP_LOCAL_OS;
+    bool case_sensitive = BUP_CLIENT_CASE_SENSITIVE;
     std::string username;
     std::string password;
     std::string software_version;
@@ -122,7 +121,6 @@ struct HelloMsg {
 
 struct HelloOkMsg {
     uint32_t protocol = BUP_PROTOCOL_VERSION;
-    uint8_t os = BUP_LOCAL_OS;
     std::string silo_name;
     std::string software_version;
 };

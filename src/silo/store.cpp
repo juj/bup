@@ -480,6 +480,13 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
         return false;
     }
     if (!lock_root(s->meta_dir, &s->lock_fd, err)) return false;
+#ifdef _WIN32
+    s->case_sensitive = false;  // see NameLess, whatever the root's own setting
+#else
+    // Linux can have case insensitive filesystems too (exFAT, SMB shares).
+    s->case_sensitive = !os_exists(s->root + "/.BUPS");
+#endif
+    LOGI("file names below the root are case %s", s->case_sensitive ? "sensitive" : "insensitive");
     s->compression = os_enable_compression(s->root);
     // New files inherit the setting from the directory they are created in.
     if (s->compression) os_enable_compression(s->tmp_dir);
@@ -501,6 +508,9 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
             lines++;
             if (!replay_line(s, line)) bad++;
         }
+    } else if (os_exists(s->journal_path)) {
+        *err = "cannot read " + native_path(s->journal_path);  // do not replace it with an empty one
+        return false;
     }
     if (bad) LOGW("journal: %zu malformed lines ignored", bad);
     if (!write_compacted_journal(s, err)) return false;

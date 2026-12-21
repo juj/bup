@@ -96,9 +96,13 @@ The commands are the same. Differences to know about:
 * Quote patterns with double quotes: `bup include "*"`. In `cmd`, single
   quotes are ordinary characters.
 * `~/.bup` is `%USERPROFILE%\.bup`.
-* **Clients only connect to silos of the same OS**, because file names,
-  timestamps and links do not carry over faithfully. A Windows client needs a
-  silo that runs on Windows.
+* A Windows client can back up to a silo on Windows or Linux. A Linux client
+  cannot use a silo on Windows: `Foo` and `foo` can be two files on Linux, but
+  not on a case insensitive filesystem.
+* On a Linux silo, a file or folder whose name only changed in case is a new
+  one: the old spelling is archived as deleted, and no content is sent again.
+  Linux limits names to 255 bytes, so very long names in non-Latin scripts
+  are reported as failed there.
 * The first `bups serve` makes Windows Firewall ask whether to accept
   connections; allow private networks. To run the silo at startup, create a
   task in Task Scheduler that runs `bups.exe serve` "whether user is logged on
@@ -250,7 +254,8 @@ The protocol is TLS 1.3 over TCP. The silo uses a self-signed certificate,
 which the client pins by fingerprint on `bup silo add` (trust on first use,
 like SSH). Messages are length-prefixed binary frames; see
 `src/common/wire.h`. Login checks the protocol version (both sides must
-match exactly) and the OS (Linux clients connect only to Linux silos), then
+match exactly) and case sensitivity (a client with a case sensitive
+filesystem needs a silo that has one too; the silo tests its root), then
 the account password, which is stored on the silo as PBKDF2-SHA256.
 
 A backup sends one batched `DIR_LIST` per directory. The silo answers per
@@ -295,7 +300,7 @@ serves each client from its own thread, sharing one locked in-memory index.
   temporary HOMEs and drives the real client. It covers versions,
   deletions, dedup, renames, large files, 600-file pipelining, odd file
   names, symlinks, special files, ignore rules, wrong passwords,
-  certificate pinning, protocol and OS mismatch, path-escape attempts,
+  certificate pinning, protocol and case sensitivity mismatch, path-escape attempts,
   ransomware-style overwrites, multiple silos with one down, concurrent
   clients, `status`, `--all`, and the debug logs.
 * `test/ui_test.py` starts `bup_ui` on a private D-Bus session bus and

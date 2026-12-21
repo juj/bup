@@ -271,8 +271,13 @@ class UiTestCase(it.BupTestCase):
         return os.path.join(self.client.home, ".bup", "config.json")
 
     def config(self):
-        with open(self.config_path(), encoding="utf-8") as f:
-            return json.load(f)
+        for attempt in range(20):
+            try:
+                with open(self.config_path(), encoding="utf-8") as f:
+                    return json.load(f)
+            except PermissionError:  # bup_ui is replacing the file right now
+                time.sleep(0.02)
+        self.fail("cannot read the configuration")
 
     def ui_env(self, client, tick_ms=200):
         return dict(client.env, BUP_UI_TICK_MS=str(tick_ms))

@@ -117,9 +117,10 @@ static std::string handshake_hello(ServerShared* sh, Conn* c)
         say("%s: rejected client with protocol version %u", c->peer.c_str(), h.protocol);
         return "";
     }
-    if (h.os != BUP_LOCAL_OS) {
-        std::string os = os_name(BUP_LOCAL_OS);
-        send_error(c, ERR_OS, "this silo runs on " + os + " and accepts only " + os + " clients");
+    if (h.case_sensitive && !sh->store->case_sensitive) {
+        send_error(c, ERR_CASE_SENSITIVITY,
+                   "This silo runs on a case insensitive filesystem and this client has a case sensitive filesystem.");
+        say("%s: rejected client with a case sensitive filesystem", c->peer.c_str());
         return "";
     }
     // Re-read the account list on every login so 'bups adduser' takes

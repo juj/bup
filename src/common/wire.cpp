@@ -1,15 +1,5 @@
 #include "common/wire.h"
 
-const char* os_name(uint8_t os)
-{
-    switch (os) {
-    case OS_LINUX: return "Linux";
-    case OS_WINDOWS: return "Windows";
-    case OS_MACOS: return "macOS";
-    }
-    return "unknown";
-}
-
 const char* action_name(uint8_t a)
 {
     switch (a) {
@@ -129,7 +119,7 @@ std::string encode(const HelloMsg& m)
     Writer w;
     w.u32(m.magic);
     w.u32(m.protocol);
-    w.u8(m.os);
+    w.u8(m.case_sensitive);
     w.str(m.username);
     w.str(m.password);
     w.str(m.software_version);
@@ -144,7 +134,7 @@ bool decode(const std::string& s, HelloMsg* m)
     // Fields after the version may change between protocol versions; let the
     // caller report a version mismatch instead of a decode failure.
     if (r.ok && (m->magic != BUP_MAGIC || m->protocol != BUP_PROTOCOL_VERSION)) return true;
-    m->os = r.u8();
+    m->case_sensitive = r.u8() != 0;
     m->username = r.str(256);
     m->password = r.str(4096);
     m->software_version = r.str(256);
@@ -155,7 +145,6 @@ std::string encode(const HelloOkMsg& m)
 {
     Writer w;
     w.u32(m.protocol);
-    w.u8(m.os);
     w.str(m.silo_name);
     w.str(m.software_version);
     return w.buf;
@@ -166,7 +155,6 @@ bool decode(const std::string& s, HelloOkMsg* m)
     Reader r(s);
     m->protocol = r.u32();
     if (r.ok && m->protocol != BUP_PROTOCOL_VERSION) return true;
-    m->os = r.u8();
     m->silo_name = r.str(256);
     m->software_version = r.str(256);
     return r.ok && r.at_end();
