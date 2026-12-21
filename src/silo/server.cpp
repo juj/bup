@@ -73,30 +73,63 @@ static void upload_discard(Upload* u)
     u->active = false;
 }
 
-// Waits for the next frame; gives up after idle_ms without any traffic or
-// when the server is shutting down.
-static bool session_recv(Conn* c, Frame* f, int idle_ms, std::atomic<bool>* stop)
+enum RecvResult { RECV_FRAME, RECV_RESULTS, RECV_FAILED };
+
+// Waits for the next frame. Returns RECV_RESULTS early when the commit
+// thread has upload results for this session to send. Gives up after
+// idle_ms without any traffic (not counting time spent waiting for commits)
+// or when the server is shutting down.
+static RecvResult session_recv(Conn* c, Frame* f, int idle_ms, std::atomic<bool>* stop, CommitSink* sink)
 {
     double last = monotonic_seconds();
     uint64_t seen = c->bytes_received + c->bytes_sent;
     for (;;) {
         bool bad;
-        if (conn_pop(c, f, &bad)) return true;
-        if (bad) return false;
+        if (conn_pop(c, f, &bad)) return RECV_FRAME;
+        if (bad) return RECV_FAILED;
         if (*stop) {
             c->err = "silo shutting down";
-            return false;
+            return RECV_FAILED;
         }
-        if (!conn_pump(c, 500)) return false;
+        size_t pending;
+        {
+            std::lock_guard<std::mutex> lk(sink->mu);
+            if (!sink->done.empty()) return RECV_RESULTS;
+            pending = sink->pending;
+        }
+        // While commits are outstanding, look for their results often.
+        if (!conn_pump(c, pending ? 5 : 500)) return RECV_FAILED;
         uint64_t now_seen = c->bytes_received + c->bytes_sent;
-        if (now_seen != seen) {
+        if (now_seen != seen || pending) {
             seen = now_seen;
             last = monotonic_seconds();
         } else if ((monotonic_seconds() - last) * 1000 > idle_ms) {
             c->err = "idle timeout";
-            return false;
+            return RECV_FAILED;
         }
     }
+}
+
+// Queues the upload results that are ready as one UPLOAD_RESULTS message.
+static void send_results(Conn* c, CommitSink* sink, std::vector<UploadResult>* ready)
+{
+    {
+        std::lock_guard<std::mutex> lk(sink->mu);
+        for (UploadResult& r : sink->done) ready->push_back(std::move(r));
+        sink->done.clear();
+    }
+    if (ready->empty()) return;
+    UploadResultsMsg m;
+    m.results.swap(*ready);
+    conn_queue(c, MSG_UPLOAD_RESULTS, encode(m));
+}
+
+static UploadResult failed_upload(uint32_t id, const std::string& why)
+{
+    UploadResult r;
+    r.upload_id = id;
+    r.message = why;
+    return r;
 }
 
 // Returns the account name on success, "" on failure (error already sent).
@@ -164,14 +197,20 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
 
     std::vector<std::pair<std::string, int64_t>> dir_mtimes;
     Upload up;
+    // Uploads are confirmed after the commit thread stored them durably.
+    std::shared_ptr<CommitSink> sink = std::make_shared<CommitSink>();
+    std::vector<UploadResult> ready;  // results decided in this thread (failures)
     uint64_t n_dirs = 0, n_uploads = 0, upload_bytes = 0;
     bool clean_exit = false;
     std::string fatal;
     double started = monotonic_seconds();
 
     while (!*sh->stop) {
+        send_results(&c, sink.get(), &ready);
         Frame f;
-        if (!session_recv(&c, &f, sh->idle_timeout_ms, sh->stop)) {
+        RecvResult got = session_recv(&c, &f, sh->idle_timeout_ms, sh->stop, sink.get());
+        if (got == RECV_RESULTS) continue;
+        if (got == RECV_FAILED) {
             fatal = c.err;
             break;
         }
@@ -246,37 +285,80 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
                 bad = true;
                 break;
             }
-            UploadResultMsg r;
-            r.upload_id = up.id;
             Sha256 got = up.hasher.finish();
             if (m.aborted) {
-                r.message = "client aborted the upload";
+                ready.push_back(failed_upload(up.id, "client aborted the upload"));
             } else if (up.write_failed) {
-                r.message = "silo could not write the file (disk full?)";
+                ready.push_back(failed_upload(up.id, "silo could not write the file (disk full?)"));
             } else if (got != m.sha || up.received != m.size) {
-                r.message = "checksum mismatch";
+                ready.push_back(failed_upload(up.id, "checksum mismatch"));
             } else {
-                if (up.fd >= 0) {
-                    os_fsync(up.fd);
-                    os_close(up.fd);
-                    up.fd = -1;
-                }
-                std::string err;
-                if (store_commit_upload(store, up.reldir, up.begin.name, up.tmp_path, up.received, got, m.mtime_ns,
-                                        up.begin.btime_ns, &r.action, &err)) {
-                    r.ok = 1;
-                    n_uploads++;
-                    upload_bytes += up.received;
-                } else {
-                    r.message = err;
-                }
+                os_close(up.fd);  // no fsync: the commit thread syncs whole batches
+                up.fd = -1;
+                PendingCommit pc;
+                pc.sink = sink;
+                pc.upload_id = up.id;
+                pc.reldir = up.reldir;
+                pc.name = up.begin.name;
+                pc.tmp_path = up.tmp_path;
+                pc.size = up.received;
+                pc.sha = got;
+                pc.mtime_ns = m.mtime_ns;
+                pc.btime_ns = up.begin.btime_ns;
+                store_queue_commit(store, std::move(pc));
                 up.tmp_path.clear();  // owned by the store now
+                n_uploads++;
+                upload_bytes += up.received;
             }
             upload_discard(&up);
-            conn_queue(&c, MSG_UPLOAD_RESULT, encode(r));
+            break;
+        }
+        case MSG_UPLOAD_SMALL: {
+            UploadSmallMsg m;
+            std::string rel;
+            if (!decode(f.payload, &m) || !store_map_dir(account, m.dir, &rel)) {
+                bad = true;
+                break;
+            }
+            for (SmallFile& sf : m.files) {
+                PendingCommit pc;
+                pc.sink = sink;
+                pc.upload_id = sf.upload_id;
+                pc.reldir = rel;
+                pc.name = sf.name;
+                pc.size = sf.data.size();
+                pc.sha = sha256_bytes(sf.data.data(), sf.data.size());
+                pc.mtime_ns = sf.mtime_ns;
+                pc.btime_ns = sf.btime_ns;
+                if (store_has_object(store, pc.sha, pc.size)) {
+                    pc.data = std::move(sf.data);  // nothing to write; kept in case the object vanishes
+                } else {
+                    int fd;
+                    std::string tmp = store_new_tmp(store, &fd);
+                    bool ok = !tmp.empty() && os_write_all(fd, sf.data.data(), sf.data.size());
+                    if (fd >= 0) os_close(fd);
+                    if (!ok) {
+                        LOGE("cannot write upload temp file: %s", errno_str().c_str());
+                        if (!tmp.empty()) os_unlink(tmp);
+                        ready.push_back(failed_upload(sf.upload_id, "silo could not write the file (disk full?)"));
+                        continue;
+                    }
+                    pc.tmp_path = tmp;
+                }
+                upload_bytes += pc.size;
+                n_uploads++;
+                store_queue_commit(store, std::move(pc));
+            }
             break;
         }
         case MSG_BYE:
+            // Everything this client sent must be stored before BYE_OK.
+            store_commit_soon(store);
+            if (!store_wait_commits(store, sink.get(), 600000)) {
+                fatal = "storing the uploads took too long";
+                break;
+            }
+            send_results(&c, sink.get(), &ready);
             store_apply_dir_mtimes(store, dir_mtimes);
             dir_mtimes.clear();
             store_sync(store);
@@ -287,6 +369,7 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
         default:
             bad = true;
         }
+        if (!fatal.empty() && !bad) break;
         if (bad) {
             fatal = std::string("malformed or unexpected ") + msg_type_name(f.type) + " message";
             send_error(&c, ERR_PROTOCOL, fatal);
@@ -301,6 +384,11 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
     }
     if (*sh->stop && !clean_exit) send_error(&c, ERR_INTERNAL, "silo is shutting down");
     upload_discard(&up);
+    // Store what was received even though the client went away: the next
+    // backup then need not send it again. Directory times go last, because
+    // placing files changes them.
+    store_commit_soon(store);
+    store_wait_commits(store, sink.get(), 600000);
     if (!dir_mtimes.empty()) store_apply_dir_mtimes(store, dir_mtimes);
     store_sync(store);
     say("%s: '%s' %s after %.1fs: %llu dirs, %llu files received (%s)%s%s", peer.c_str(), account.c_str(),

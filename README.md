@@ -266,6 +266,27 @@ listings in flight. A worker thread hashes files while uploads stream in
 wait has a timeout. Each silo is backed up from its own thread, and the silo
 serves each client from its own thread, sharing one locked in-memory index.
 
+Small files are handled differently, because their cost is per file rather
+than per byte:
+
+* **No hash round trip:** a file under 64 KiB is never asked for by hash.
+  The client sends it right away, together with the other small files of its
+  directory, in one `UPLOAD_SMALL` message. The silo deduplicates the
+  content when it stores it.
+* **Group commit:** the silo confirms an upload only once its content is
+  safely on disk. Instead of an fsync per file, it writes uploads to temp
+  files and a commit thread syncs them in batches: up to 1024 files or 64 MB,
+  or every 200 ms. On Linux one `syncfs()` covers a batch; Windows flushes
+  the batch's files in parallel. Only then are they moved into the content
+  store and the backup tree, so a crash can never leave a stored file whose
+  content did not reach the disk. The silo confirms a whole batch in one
+  `UPLOAD_RESULTS` message.
+* **Upload window:** the client keeps up to 4096 uploads (256 MB)
+  unconfirmed, so it keeps sending while the silo syncs.
+
+On one machine with an ext4 disk, the first backup of 20,000 files of
+0.5–4 KB went from 72 s to 3.4 s with these changes.
+
 ## Design decisions not fixed by the specification
 
 * **Silo path:** the silo path is `<root>/<account>/<absolute client path>`,
@@ -282,9 +303,10 @@ serves each client from its own thread, sharing one locked in-memory index.
 * **Shared hardlinks:** hardlinked duplicates share one inode, so they show
   the timestamp of the first copy on disk. The index keeps each file's own
   timestamps, and reflinks don't have this limitation.
-* **Duplicates within one run:** when two new identical files appear in the
-  same backup, the client uploads one. It then offers the other's hash once
-  that upload has landed, so the content is transferred only once.
+* **Duplicates within one run:** when two new identical files of 64 KiB or
+  more appear in the same backup, the client uploads one. It then offers the
+  other's hash once that upload has landed, so the content is transferred
+  only once. Smaller duplicates are sent each time and stored once.
 * **`bup status`:** lists files whose mtime or ctime is newer than the last
   successful backup to each silo. Exit code 3 means something is pending.
   Local deletions are only detected by the next backup.
@@ -302,7 +324,8 @@ serves each client from its own thread, sharing one locked in-memory index.
   names, symlinks, special files, ignore rules, wrong passwords,
   certificate pinning, protocol and case sensitivity mismatch, path-escape attempts,
   ransomware-style overwrites, multiple silos with one down, concurrent
-  clients, `status`, `--all`, and the debug logs.
+  clients, `status`, `--all`, and the debug logs. It also covers batched
+  small-file uploads, and a silo killed in the middle of a backup.
 * `test/ui_test.py` starts `bup_ui` on a private D-Bus session bus and
   Xvfb. A fake StatusNotifierWatcher plays the desktop's tray host. The
   test checks icon registration and properties, and the menu contents. It

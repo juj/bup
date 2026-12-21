@@ -29,6 +29,15 @@
 //
 // All public functions take the store mutex, so several client sessions can
 // work concurrently and always see a consistent tree.
+//
+// Durability (group commit): content must be on disk before any name in the
+// silo refers to it, or a power cut could leave a valid-looking object with
+// garbage inside, which later backups would then link to. Rather than an
+// fsync per uploaded file, sessions write uploads to temp files and queue
+// them with store_queue_commit(). A commit thread syncs a whole batch at once
+// (os_sync_files), then moves the files into place and reports the results
+// to each session's CommitSink. A crash before that sync loses only uploads
+// that were never confirmed to the client, which the next backup sends again.
 #pragma once
 
 #include "common/os.h"
@@ -38,9 +47,12 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include <condition_variable>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <thread>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -73,6 +85,29 @@ struct StoreStats {
     uint64_t entries_archived = 0;
 };
 
+// Where the commit thread reports one session's results.
+struct CommitSink {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<UploadResult> done;  // not yet sent to the client
+    size_t pending = 0;              // queued, not yet in `done`
+};
+
+// A fully received upload waiting for the next group commit.
+struct PendingCommit {
+    std::shared_ptr<CommitSink> sink;
+    uint32_t upload_id = 0;
+    std::string reldir, name;
+    // The received content, not yet synced. Empty when the content was
+    // already in the store on arrival; then `data` keeps a small file's
+    // content in case that object disappears before the commit.
+    std::string tmp_path;
+    std::string data;
+    uint64_t size = 0;
+    Sha256 sha{};
+    int64_t mtime_ns = 0, btime_ns = 0;
+};
+
 struct SiloStore {
     std::string root;
     std::string meta_dir;
@@ -87,10 +122,34 @@ struct SiloStore {
     FILE* journal = nullptr;
     int lock_fd = -1;
     uint64_t tmp_counter = 0;
+    int pid = 0;
+    bool reflink_ok = true;  // cleared after the first failure: the file system has no reflinks
     bool case_sensitive = false;  // can "Foo" and "foo" be two files below the root?
     const char* compression = nullptr;  // file system name when transparent compression is on
     StoreStats stats;
+
+    // Group commit (see above). commit_mu guards the queue; the commit
+    // thread takes `mu` only to move a synced batch into place.
+    std::mutex commit_mu;
+    std::condition_variable commit_cv;
+    std::vector<PendingCommit> commit_queue;
+    uint64_t commit_bytes = 0;
+    double commit_oldest = 0;  // monotonic_seconds() of the oldest queued item
+    bool commit_urgent = false;
+    bool commit_stop = false;
+    std::thread committer;
+
+    SiloStore() = default;
+    SiloStore(const SiloStore&) = delete;
+    SiloStore& operator=(const SiloStore&) = delete;
+    ~SiloStore();  // stops the commit thread if store_close() was not called
 };
+
+// Group commit limits: a batch is synced when it reaches either size, or
+// when its oldest upload has waited COMMIT_MAX_DELAY_S.
+static const size_t COMMIT_MAX_FILES = 1024;
+static const uint64_t COMMIT_MAX_BYTES = 64u << 20;
+static const double COMMIT_MAX_DELAY_S = 0.2;
 
 bool store_open(SiloStore* s, const std::string& root, std::string* err);
 void store_close(SiloStore* s);
@@ -108,7 +167,20 @@ void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, H
 // Creates a new empty temp file for an upload. Returns its path, or "" on error.
 std::string store_new_tmp(SiloStore* s, int* fd);
 
-// Moves a fully received upload into place. Takes ownership of tmp_path.
+// Is this content already in the store? (Memory only: no disk access.)
+bool store_has_object(SiloStore* s, const Sha256& sha, uint64_t size);
+
+// Queues a received upload for the next group commit; its result arrives in
+// item.sink. Takes ownership of item.tmp_path.
+void store_queue_commit(SiloStore* s, PendingCommit&& item);
+// Asks the commit thread not to wait for a fuller batch (end of a session).
+void store_commit_soon(SiloStore* s);
+// Waits until the commit thread has handled every item of `sink`.
+bool store_wait_commits(SiloStore* s, CommitSink* sink, int timeout_ms);
+
+// Moves a received upload into place right away. The caller must have made
+// tmp_path's content durable (fsync or os_sync_files) first. Takes ownership
+// of tmp_path.
 bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::string& name, const std::string& tmp_path,
                          uint64_t size, const Sha256& sha, int64_t mtime_ns, int64_t btime_ns, uint8_t* action,
                          std::string* err);

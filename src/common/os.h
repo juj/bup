@@ -59,11 +59,24 @@ int os_open_read(const std::string& path, bool follow);
 // Creates a file (must_be_new) or truncates it. A mode without group/other
 // bits makes the file accessible to the owner (and Windows administrators) only.
 int os_open_write(const std::string& path, bool must_be_new, int mode);
-int os_open_temp(const std::string& dir, const std::string& prefix, std::string* path);
+// Creates a new file with a unique name in `dir`. On POSIX, `mode` 0444
+// creates it read-only for every later open while the returned descriptor
+// can still write. Windows ignores `mode`: see OS_TEMP_HONORS_MODE.
+int os_open_temp(const std::string& dir, const std::string& prefix, std::string* path, int mode = 0600);
+#ifdef _WIN32
+static const bool OS_TEMP_HONORS_MODE = false;
+#else
+static const bool OS_TEMP_HONORS_MODE = true;
+#endif
 int64_t os_read(int fd, void* buf, size_t n);  // -1 on error
 bool os_write_all(int fd, const void* data, size_t n);
 bool os_fsync(int fd);
 void os_close(int fd);
+// Makes the content of `files` durable, all of them on the file system that
+// holds `root`, like an fsync of each but cheaper for many files: Linux
+// syncs the file system once, Windows flushes the files in parallel.
+// Files must not be open elsewhere for writing.
+bool os_sync_files(const std::string& root, const std::vector<std::string>& files);
 FILE* os_fopen(const std::string& path, const char* mode);  // binary mode
 bool os_fsync_file(FILE* f);
 

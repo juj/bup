@@ -19,6 +19,14 @@ static const int CONNECT_TIMEOUT_MS = 15000;
 static const int STALL_TIMEOUT_S = 180;
 static const size_t MAX_DIRS_IN_FLIGHT = 16;
 static const size_t MAX_OUTPUT_BACKLOG = 4u << 20;
+// Uploads sent but not yet confirmed. The silo confirms in batches once they
+// are safely on its disk (group commit: up to 1024 files or 64 MB, or after
+// 200 ms), so the window must hold more than one such batch.
+static const size_t MAX_UNACKED_UPLOADS = 4096;
+static const uint64_t MAX_UNACKED_BYTES = 256u << 20;
+// Small files of one directory travel together in UPLOAD_SMALL messages.
+static const size_t SMALL_BATCH_FILES = 512;
+static const size_t SMALL_BATCH_BYTES = 1u << 20;
 
 // ---- shared helpers ---------------------------------------------------------
 
@@ -261,8 +269,15 @@ struct Session {
     uint32_t next_req = 1;
     std::map<uint32_t, size_t> dirs_in_flight;
     std::map<uint32_t, HashDone> hashes_in_flight;
-    std::deque<std::pair<size_t, size_t>> upload_queue;
-    std::map<uint32_t, std::pair<size_t, size_t>> uploads_in_flight;
+    std::deque<std::pair<size_t, size_t>> upload_queue;  // files sent with UPLOAD_BEGIN/DATA/END
+    std::deque<std::pair<size_t, size_t>> small_queue;   // files sent in UPLOAD_SMALL
+    struct InFlight {
+        size_t dir, idx;
+        uint64_t bytes;
+        bool large;  // sent with UPLOAD_BEGIN (counted in sizes_pending)
+    };
+    std::map<uint32_t, InFlight> uploads_in_flight;  // sent, not yet confirmed
+    uint64_t unacked_bytes = 0;
     CurrentUpload cur;
     std::string fatal;
     const std::atomic<bool>* cancel = nullptr;
@@ -288,6 +303,15 @@ static void queue_upload(Session* s, size_t dir, size_t idx)
     s->sizes_seen.insert(size);
     s->sizes_pending[size]++;
     s->upload_queue.push_back({dir, idx});
+}
+
+static bool is_small(const LocalEntry& e) { return e.w.size < BUP_SMALL_FILE_MAX; }
+
+// May another upload start? At least one is always allowed, however large.
+static bool window_open(Session* s)
+{
+    return s->uploads_in_flight.empty() ||
+           (s->uploads_in_flight.size() < MAX_UNACKED_UPLOADS && s->unacked_bytes < MAX_UNACKED_BYTES);
 }
 
 static void upload_settled(Session* s, const LocalEntry& e)
@@ -355,7 +379,9 @@ static void handle_dir_result(Session* s, const DirResultMsg& r)
             break;
         case ACT_NEED_HASH: job.idx.push_back(i); break;
         case ACT_NEED_UPLOAD:
-            if (s->sizes_seen.count(e.w.size)) s->deferred.push_back({dir, i});
+            // The silo deduplicates small files itself when it stores them.
+            if (is_small(e)) s->small_queue.push_back({dir, i});
+            else if (s->sizes_seen.count(e.w.size)) s->deferred.push_back({dir, i});
             else queue_upload(s, dir, i);
             break;
         case ACT_UPDATED:
@@ -390,7 +416,10 @@ static void handle_hash_result(Session* s, const HashResultMsg& r)
             s->st->linked++;
             report(s, "dedup", e, " (identical content already on silo, not re-sent)");
             break;
-        case ACT_NEED_UPLOAD: queue_upload(s, d.dir, d.idx[k]); break;
+        case ACT_NEED_UPLOAD:
+            if (is_small(e)) s->small_queue.push_back({d.dir, d.idx[k]});
+            else queue_upload(s, d.dir, d.idx[k]);
+            break;
         default:
             s->st->failed++;
             report(s, "REJECTED", e, " (silo refused this file)");
@@ -399,24 +428,111 @@ static void handle_hash_result(Session* s, const HashResultMsg& r)
     s->hashes_in_flight.erase(it);
 }
 
-static void handle_upload_result(Session* s, const UploadResultMsg& r)
+static void handle_upload_result(Session* s, const UploadResult& r)
 {
     auto it = s->uploads_in_flight.find(r.upload_id);
     if (it == s->uploads_in_flight.end()) {
         s->fatal = "silo answered an unknown upload";
         return;
     }
-    const LocalEntry& e = entry(s, it->second.first, it->second.second);
+    Session::InFlight f = it->second;
     s->uploads_in_flight.erase(it);
-    upload_settled(s, e);
+    s->unacked_bytes -= f.bytes;
+    const LocalEntry& e = entry(s, f.dir, f.idx);
+    if (f.large) upload_settled(s, e);
     if (!r.ok) {
         s->st->failed++;
         report(s, "FAILED", e, " (" + r.message + ")");
         return;
     }
-    s->st->uploaded++;
-    s->st->bytes_uploaded += e.w.size;
-    report(s, "uploaded", e, " (" + human_bytes(e.w.size) + ")");
+    switch (r.action) {
+    case ACT_LINKED:
+        s->st->linked++;
+        report(s, "dedup", e, " (identical content already on silo, not stored again)");
+        break;
+    case ACT_UPDATED:
+        s->st->unchanged++;
+        if (s->out->show_unchanged) report(s, "unchanged", e, " (content identical, timestamps updated)");
+        break;
+    default:
+        s->st->uploaded++;
+        s->st->bytes_uploaded += f.bytes;
+        report(s, "uploaded", e, " (" + human_bytes(f.bytes) + ")");
+    }
+}
+
+// Reads a whole small file. Returns 1 with the content, 0 if the file has
+// grown to BUP_SMALL_FILE_MAX or more since the scan (send it the normal
+// way), -1 with *why on error.
+static int read_small(const LocalEntry& e, std::string* data, int64_t* mtime_ns, bool* changed, std::string* why)
+{
+    int fd = os_open_read(e.local_path, e.follow);
+    if (fd < 0) {
+        *why = errno_str();
+        return -1;
+    }
+    FileInfo fi;
+    if (!os_fstat(fd, &fi) || fi.kind != FK_FILE) {
+        *why = "not a regular file any more";
+        os_close(fd);
+        return -1;
+    }
+    if (fi.size >= BUP_SMALL_FILE_MAX) {
+        os_close(fd);
+        return 0;
+    }
+    data->resize(BUP_SMALL_FILE_MAX);
+    size_t got = 0;
+    int64_t n = 0;
+    while (got < data->size() && (n = os_read(fd, &(*data)[got], data->size() - got)) > 0) got += (size_t)n;
+    if (n < 0) *why = errno_str();
+    FileInfo after;
+    *changed = os_fstat(fd, &after) && after.mtime_ns != fi.mtime_ns;
+    os_close(fd);
+    if (n < 0) return -1;
+    if (got >= BUP_SMALL_FILE_MAX) return 0;  // grew while being read
+    data->resize(got);
+    *mtime_ns = fi.mtime_ns;
+    return 1;
+}
+
+// Sends queued small files, a directory's worth per UPLOAD_SMALL message.
+static void send_small_batches(Session* s)
+{
+    while (!s->small_queue.empty() && window_open(s) && conn_pending_output(&s->conn) < MAX_OUTPUT_BACKLOG) {
+        size_t dir = s->small_queue.front().first;
+        UploadSmallMsg m;
+        m.dir = wire_path(s->scan->dirs[dir].dir);
+        size_t bytes = 0;
+        while (!s->small_queue.empty() && s->small_queue.front().first == dir && m.files.size() < SMALL_BATCH_FILES &&
+               bytes < SMALL_BATCH_BYTES && s->uploads_in_flight.size() < MAX_UNACKED_UPLOADS) {
+            size_t idx = s->small_queue.front().second;
+            s->small_queue.pop_front();
+            const LocalEntry& e = entry(s, dir, idx);
+            SmallFile f;
+            bool changed = false;
+            std::string why;
+            int r = read_small(e, &f.data, &f.mtime_ns, &changed, &why);
+            if (r == 0) {
+                queue_upload(s, dir, idx);
+                continue;
+            }
+            if (r < 0) {
+                s->st->failed++;
+                report(s, "FAILED", e, " (cannot read: " + why + ")");
+                continue;
+            }
+            if (changed) report(s, "note", e, " changed while uploading; the next backup will catch up");
+            f.upload_id = s->next_req++;
+            f.name = e.w.name;
+            f.btime_ns = e.w.btime_ns;
+            bytes += f.data.size();
+            s->uploads_in_flight[f.upload_id] = Session::InFlight{dir, idx, f.data.size(), false};
+            s->unacked_bytes += f.data.size();
+            m.files.push_back(std::move(f));
+        }
+        if (!m.files.empty()) conn_queue(&s->conn, MSG_UPLOAD_SMALL, encode(m));
+    }
 }
 
 static void start_upload(Session* s)
@@ -491,15 +607,16 @@ static void continue_upload(Session* s)
         u.fd = -1;
         u.active = false;
         conn_queue(&s->conn, MSG_UPLOAD_END, encode(end));
-        s->uploads_in_flight[u.id] = {u.dir, u.idx};
+        s->uploads_in_flight[u.id] = Session::InFlight{u.dir, u.idx, u.sent, true};
+        s->unacked_bytes += u.sent;
     }
 }
 
 static bool all_done(Session* s)
 {
     return s->next_dir == s->scan->dirs.size() && s->dirs_in_flight.empty() && s->hashes_in_flight.empty() &&
-           s->deferred.empty() &&
-           s->upload_queue.empty() && !s->cur.active && s->uploads_in_flight.empty() && s->hasher.idle();
+           s->deferred.empty() && s->upload_queue.empty() && s->small_queue.empty() && !s->cur.active &&
+           s->uploads_in_flight.empty() && s->hasher.idle();
 }
 
 static void run_loop(Session* s)
@@ -538,9 +655,15 @@ static void run_loop(Session* s)
             hashing = !s->hasher.jobs.empty() || s->hasher.busy > 0;
         }
         release_deferred(s);
-        // 3. Stream file content, one file at a time, interleaved with the above.
-        if (!s->cur.active && !s->upload_queue.empty() && s->uploads_in_flight.size() < 8) start_upload(s);
+        // 3. Send content: small files in batches, larger ones streamed one at
+        // a time, as many as the window of unconfirmed uploads allows.
+        send_small_batches(s);
         continue_upload(s);
+        while (!s->cur.active && !s->upload_queue.empty() && window_open(s) &&
+               conn_pending_output(&s->conn) < MAX_OUTPUT_BACKLOG) {
+            start_upload(s);
+            continue_upload(s);
+        }
 
         // 4. Network I/O.
         bool io_ok = conn_pump(&s->conn, hashing ? 10 : 200);
@@ -560,10 +683,16 @@ static void run_loop(Session* s)
                 else handle_hash_result(s, r);
                 break;
             }
-            case MSG_UPLOAD_RESULT: {
-                UploadResultMsg r;
-                if (!decode(f.payload, &r)) s->fatal = "malformed UPLOAD_RESULT";
-                else handle_upload_result(s, r);
+            case MSG_UPLOAD_RESULTS: {
+                UploadResultsMsg r;
+                if (!decode(f.payload, &r)) {
+                    s->fatal = "malformed UPLOAD_RESULTS";
+                    break;
+                }
+                for (const UploadResult& u : r.results) {
+                    handle_upload_result(s, u);
+                    if (!s->fatal.empty()) break;
+                }
                 break;
             }
             case MSG_ERROR: {

@@ -8,10 +8,20 @@
 //   HELLO            -> HELLO_OK | ERROR      (protocol version + case sensitivity + login)
 //   DIR_LIST*        -> DIR_RESULT            (batched directory listing)
 //   HASHES*          -> HASH_RESULT           (SHA-256 of files the silo asked about)
-//   UPLOAD_BEGIN, UPLOAD_DATA*, UPLOAD_END -> UPLOAD_RESULT
+//   UPLOAD_BEGIN, UPLOAD_DATA*, UPLOAD_END     (one file of BUP_SMALL_FILE_MAX or more)
+//   UPLOAD_SMALL                               (several small files of one directory)
+//                    <- UPLOAD_RESULTS        (silo -> client, batched; see below)
 //   BYE              -> BYE_OK
-// The client may pipeline requests (several DIR_LISTs in flight, interleaved
-// with upload data); the silo answers each request in order.
+// The client pipelines requests: several DIR_LISTs, HASHES and uploads are
+// in flight at once, and answers carry the request or upload id. The silo
+// answers DIR_LIST and HASHES right away. It confirms uploads in batches,
+// once their content is safely on its disk (group commit), so a client
+// keeps many uploads unconfirmed at a time.
+//
+// Files smaller than BUP_SMALL_FILE_MAX are never asked for by hash: the
+// silo answers NEED_UPLOAD, the client sends the content in UPLOAD_SMALL, and
+// the silo deduplicates it when storing it. Sending a few KB is cheaper than
+// a round trip and a second read of the file.
 #pragma once
 
 #include "common/sha256.h"
@@ -23,10 +33,11 @@
 
 static const uint32_t BUP_MAGIC = 0x42555031;  // "BUP1"
 // Bump whenever the wire format changes. Client and silo must match exactly.
-static const uint32_t BUP_PROTOCOL_VERSION = 2;
+static const uint32_t BUP_PROTOCOL_VERSION = 3;
 static const uint16_t BUP_DEFAULT_PORT = 47474;
 static const uint32_t BUP_MAX_FRAME = 64u << 20;
 static const uint32_t BUP_UPLOAD_CHUNK = 256u << 10;
+static const uint32_t BUP_SMALL_FILE_MAX = 64u << 10;  // smaller files travel in UPLOAD_SMALL
 
 // Can "Foo" and "foo" be two different files on this client? If so, only a
 // silo on a case sensitive filesystem can hold its backups; the silo checks
@@ -48,7 +59,8 @@ enum MsgType : uint8_t {
     MSG_UPLOAD_BEGIN = 20,
     MSG_UPLOAD_DATA = 21,
     MSG_UPLOAD_END = 22,
-    MSG_UPLOAD_RESULT = 23,
+    MSG_UPLOAD_RESULTS = 23,
+    MSG_UPLOAD_SMALL = 24,
     MSG_BYE = 30,
     MSG_BYE_OK = 31,
 };
@@ -188,11 +200,32 @@ struct UploadEndMsg {
     uint8_t aborted = 0;   // client could not read the file; discard
 };
 
-struct UploadResultMsg {
+struct UploadResult {
     uint32_t upload_id = 0;
     uint8_t ok = 0;
-    uint8_t action = ACT_UNCHANGED;  // ACT_NEED_UPLOAD (stored) or ACT_LINKED
-    std::string message;
+    // ACT_NEED_UPLOAD: content stored; ACT_LINKED: identical content was
+    // already on the silo; ACT_UPDATED: same content as the current version,
+    // only its timestamps changed.
+    uint8_t action = ACT_UNCHANGED;
+    std::string message;  // why it failed
+};
+
+// Confirms uploads once they are stored durably, in any order.
+struct UploadResultsMsg {
+    std::vector<UploadResult> results;
+};
+
+struct SmallFile {
+    uint32_t upload_id = 0;
+    std::string name;
+    int64_t mtime_ns = 0;  // as observed when the client read the file
+    int64_t btime_ns = 0;
+    std::string data;  // the whole content, shorter than BUP_SMALL_FILE_MAX
+};
+
+struct UploadSmallMsg {
+    std::string dir;
+    std::vector<SmallFile> files;
 };
 
 std::string encode(const HelloMsg& m);
@@ -204,7 +237,8 @@ std::string encode(const HashesMsg& m);
 std::string encode(const HashResultMsg& m);
 std::string encode(const UploadBeginMsg& m);
 std::string encode(const UploadEndMsg& m);
-std::string encode(const UploadResultMsg& m);
+std::string encode(const UploadResultsMsg& m);
+std::string encode(const UploadSmallMsg& m);
 std::string encode_upload_data(uint32_t upload_id, const void* data, size_t len);
 
 bool decode(const std::string& s, HelloMsg* m);
@@ -216,6 +250,7 @@ bool decode(const std::string& s, HashesMsg* m);
 bool decode(const std::string& s, HashResultMsg* m);
 bool decode(const std::string& s, UploadBeginMsg* m);
 bool decode(const std::string& s, UploadEndMsg* m);
-bool decode(const std::string& s, UploadResultMsg* m);
+bool decode(const std::string& s, UploadResultsMsg* m);
+bool decode(const std::string& s, UploadSmallMsg* m);
 // UPLOAD_DATA: returns the payload as a view into `s` (offset/length).
 bool decode_upload_data(const std::string& s, uint32_t* upload_id, size_t* data_off, size_t* data_len);

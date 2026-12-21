@@ -27,7 +27,8 @@ const char* msg_type_name(uint8_t t)
     case MSG_UPLOAD_BEGIN: return "UPLOAD_BEGIN";
     case MSG_UPLOAD_DATA: return "UPLOAD_DATA";
     case MSG_UPLOAD_END: return "UPLOAD_END";
-    case MSG_UPLOAD_RESULT: return "UPLOAD_RESULT";
+    case MSG_UPLOAD_RESULTS: return "UPLOAD_RESULTS";
+    case MSG_UPLOAD_SMALL: return "UPLOAD_SMALL";
     case MSG_BYE: return "BYE";
     case MSG_BYE_OK: return "BYE_OK";
     }
@@ -336,23 +337,72 @@ bool decode(const std::string& s, UploadEndMsg* m)
     return r.ok && r.at_end();
 }
 
-std::string encode(const UploadResultMsg& m)
+std::string encode(const UploadResultsMsg& m)
 {
     Writer w;
-    w.u32(m.upload_id);
-    w.u8(m.ok);
-    w.u8(m.action);
-    w.str(m.message);
+    w.u32((uint32_t)m.results.size());
+    for (const UploadResult& u : m.results) {
+        w.u32(u.upload_id);
+        w.u8(u.ok);
+        w.u8(u.action);
+        w.str(u.message);
+    }
     return w.buf;
 }
 
-bool decode(const std::string& s, UploadResultMsg* m)
+bool decode(const std::string& s, UploadResultsMsg* m)
 {
     Reader r(s);
-    m->upload_id = r.u32();
-    m->ok = r.u8();
-    m->action = r.u8();
-    m->message = r.str(65536);
+    uint32_t n = r.u32();
+    m->results.clear();
+    // Each result takes at least 10 bytes: reject absurd counts up front.
+    if (!r.ok || n > s.size() / 10) return false;
+    m->results.resize(n);
+    for (UploadResult& u : m->results) {
+        u.upload_id = r.u32();
+        u.ok = r.u8();
+        u.action = r.u8();
+        u.message = r.str(65536);
+        if (!r.ok) return false;
+    }
+    return r.ok && r.at_end();
+}
+
+std::string encode(const UploadSmallMsg& m)
+{
+    Writer w;
+    size_t total = m.dir.size() + 8;
+    for (const SmallFile& f : m.files) total += f.name.size() + f.data.size() + 32;
+    w.buf.reserve(total);
+    w.str(m.dir);
+    w.u32((uint32_t)m.files.size());
+    for (const SmallFile& f : m.files) {
+        w.u32(f.upload_id);
+        w.str(f.name);
+        w.i64(f.mtime_ns);
+        w.i64(f.btime_ns);
+        w.str(f.data);
+    }
+    return w.buf;
+}
+
+bool decode(const std::string& s, UploadSmallMsg* m)
+{
+    Reader r(s);
+    m->dir = r.str(65536);
+    uint32_t n = r.u32();
+    m->files.clear();
+    // Each file takes at least 28 bytes: reject absurd counts up front.
+    if (!r.ok || n > s.size() / 28) return false;
+    m->files.resize(n);
+    for (SmallFile& f : m->files) {
+        f.upload_id = r.u32();
+        f.name = r.str(65536);
+        f.mtime_ns = r.i64();
+        f.btime_ns = r.i64();
+        f.data = r.str(BUP_SMALL_FILE_MAX - 1);
+        if (!r.ok) return false;
+    }
     return r.ok && r.at_end();
 }
 

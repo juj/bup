@@ -13,6 +13,8 @@
 #include <string.h>
 
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -333,6 +335,60 @@ TEST(wire_roundtrip)
     CHECK(id == 5 && data.substr(off, len) == "hello");
 }
 
+TEST(wire_small_uploads_and_results)
+{
+    UploadSmallMsg m;
+    m.dir = "/home/john/x";
+    SmallFile f;
+    f.upload_id = 3;
+    f.name = "a.txt";
+    f.mtime_ns = -7;
+    f.btime_ns = 11;
+    f.data = std::string("x\0y", 3);
+    m.files.push_back(f);
+    f.upload_id = 4;
+    f.name = "empty";
+    f.data.clear();
+    m.files.push_back(f);
+    UploadSmallMsg d;
+    CHECK(decode(encode(m), &d));
+    CHECK_STR(d.dir, m.dir);
+    CHECK_EQ(d.files.size(), (size_t)2);
+    CHECK(d.files[0].upload_id == 3 && d.files[0].name == "a.txt" && d.files[0].mtime_ns == -7 &&
+          d.files[0].btime_ns == 11 && d.files[0].data == std::string("x\0y", 3));
+    CHECK(d.files[1].upload_id == 4 && d.files[1].data.empty());
+    // A "small" file may not be BUP_SMALL_FILE_MAX bytes or longer.
+    m.files[1].data.assign(BUP_SMALL_FILE_MAX, 'z');
+    CHECK(!decode(encode(m), &d));
+    // Truncated messages and absurd counts are rejected.
+    m.files.pop_back();
+    std::string enc = encode(m);
+    CHECK(!decode(enc.substr(0, enc.size() - 1), &d));
+    Writer w;
+    w.str("/x");
+    w.u32(0x7fffffff);
+    CHECK(!decode(w.buf, &d));
+
+    UploadResultsMsg rm;
+    UploadResult r;
+    r.upload_id = 1;
+    r.ok = 1;
+    r.action = ACT_LINKED;
+    rm.results.push_back(r);
+    r.upload_id = 2;
+    r.ok = 0;
+    r.message = "disk full";
+    rm.results.push_back(r);
+    UploadResultsMsg rd;
+    CHECK(decode(encode(rm), &rd));
+    CHECK_EQ(rd.results.size(), (size_t)2);
+    CHECK(rd.results[0].upload_id == 1 && rd.results[0].ok == 1 && rd.results[0].action == ACT_LINKED);
+    CHECK(rd.results[1].upload_id == 2 && rd.results[1].ok == 0 && rd.results[1].message == "disk full");
+    Writer w2;
+    w2.u32(1000000);
+    CHECK(!decode(w2.buf, &rd));
+}
+
 TEST(wire_rejects_garbage)
 {
     DirListMsg d;
@@ -512,6 +568,10 @@ TEST(store_map_dir)
     CHECK(!store_map_dir("../x", "/a", &rel));
 }
 
+// Content of at least BUP_SMALL_FILE_MAX bytes: the silo asks for the hash of
+// such files before deciding whether it needs them.
+static std::string big(char c) { return std::string(BUP_SMALL_FILE_MAX + 100, c); }
+
 TEST(store_upload_version_and_dedup)
 {
     TempDir t;
@@ -520,16 +580,20 @@ TEST(store_upload_version_and_dedup)
     CHECK(store_open(s, t.path + "/silo", &err));
     std::string reldir = "PC/home/u/p";
     std::string dir = t.path + "/silo/" + reldir;
+    const std::string hello = big('h'), world = big('w');
+    const uint64_t n = hello.size();
 
     // New file: silo asks for upload.
     DirListMsg m;
     m.dir = "/home/u/p";
-    m.entries.push_back(file_entry("foo.txt", 5, 1000000000LL));
+    m.entries.push_back(file_entry("foo.txt", n, 1000000000LL));
     DirResultMsg r;
     store_dir_list(s, reldir, m, &r);
     CHECK(r.actions.size() == 1 && r.actions[0] == ACT_NEED_UPLOAD);
-    CHECK(upload(s, reldir, "foo.txt", "hello", 1000000000LL));
-    CHECK_STR(slurp(dir + "/foo.txt"), "hello");
+    uint8_t a = 0;
+    CHECK(upload(s, reldir, "foo.txt", hello, 1000000000LL, &a));
+    CHECK(a == ACT_NEED_UPLOAD);
+    CHECK(slurp(dir + "/foo.txt") == hello);
     FileInfo fi;
     CHECK(os_stat(dir + "/foo.txt", false, &fi) && (fi.mode & 0222) == 0);  // read-only
     CHECK_EQ(fi.mtime_ns, (int64_t)1000000000LL);
@@ -546,29 +610,30 @@ TEST(store_upload_version_and_dedup)
     hm.dir = m.dir;
     HashItem hi;
     hi.name = "foo.txt";
-    hi.size = 5;
+    hi.size = n;
     hi.mtime_ns = 2000000000LL;
-    hi.sha = sha256_bytes("world", 5);
+    hi.sha = sha256_bytes(world.data(), n);
     hm.items.push_back(hi);
     HashResultMsg hr;
     store_hashes(s, reldir, hm, &hr);
     CHECK(hr.actions[0] == ACT_NEED_UPLOAD);
-    CHECK(upload(s, reldir, "foo.txt", "world", 2000000000LL));
-    CHECK_STR(slurp(dir + "/foo.txt"), "world");
-    // Old version kept under a versioned name.
+    CHECK(upload(s, reldir, "foo.txt", world, 2000000000LL));
+    CHECK(slurp(dir + "/foo.txt") == world);
+    // Old version kept under a versioned name, with its own timestamp.
     std::string old = dir + "/" + versioned_file_name("foo.txt", version_timestamp(1), 0);
-    CHECK_STR(slurp(old), "hello");
+    CHECK(slurp(old) == hello);
+    CHECK(os_stat(old, false, &fi) && fi.mtime_ns == 1000000000LL);
 
     // Copy of existing content under a new name: deduplicated via hash.
-    m.entries.push_back(file_entry("copy.txt", 5, 3000000000LL));
+    m.entries.push_back(file_entry("copy.txt", n, 3000000000LL));
     store_dir_list(s, reldir, m, &r);
     CHECK(r.actions[1] == ACT_NEED_HASH);
     hm.items[0].name = "copy.txt";
     hm.items[0].mtime_ns = 3000000000LL;
-    hm.items[0].sha = sha256_bytes("hello", 5);  // content of the old version
+    hm.items[0].sha = sha256_bytes(hello.data(), n);  // content of the old version
     store_hashes(s, reldir, hm, &hr);
     CHECK(hr.actions[0] == ACT_LINKED);
-    CHECK_STR(slurp(dir + "/copy.txt"), "hello");
+    CHECK(slurp(dir + "/copy.txt") == hello);
     CHECK_EQ(store_object_count(s), (size_t)2);
 
     // Touch without content change: metadata update, no new version.
@@ -577,13 +642,122 @@ TEST(store_upload_version_and_dedup)
     CHECK(r.actions[0] == ACT_NEED_HASH);
     hm.items[0].name = "foo.txt";
     hm.items[0].mtime_ns = 4000000000LL;
-    hm.items[0].sha = sha256_bytes("world", 5);
+    hm.items[0].sha = sha256_bytes(world.data(), n);
     store_hashes(s, reldir, hm, &hr);
     CHECK(hr.actions[0] == ACT_UPDATED);
     CHECK_EQ(count_entries_with_prefix(dir, "foo."), 2);  // foo.txt + one version
 
     store_close(s);
     delete s;
+}
+
+TEST(store_small_files_deduplicated_on_commit)
+{
+    TempDir t;
+    SiloStore s;
+    std::string err;
+    CHECK(store_open(&s, t.path, &err));
+    std::string reldir = "PC/d";
+    std::string dir = t.path + "/" + reldir;
+    DirListMsg m;
+    m.dir = "/d";
+    m.entries.push_back(file_entry("a.txt", 5, 1000000000LL));
+    DirResultMsg r;
+    store_dir_list(&s, reldir, m, &r);
+    CHECK(r.actions[0] == ACT_NEED_UPLOAD);
+    uint8_t a = 0;
+    CHECK(upload(&s, reldir, "a.txt", "hello", 1000000000LL, &a));
+    CHECK(a == ACT_NEED_UPLOAD);
+
+    // Same size and known content: still no hash round trip for small files.
+    m.entries.push_back(file_entry("b.txt", 5, 2000000000LL));
+    store_dir_list(&s, reldir, m, &r);
+    CHECK(r.actions[0] == ACT_UNCHANGED);
+    CHECK(r.actions[1] == ACT_NEED_UPLOAD);
+    CHECK(upload(&s, reldir, "b.txt", "hello", 2000000000LL, &a));
+    CHECK(a == ACT_LINKED);  // the content is stored once
+    CHECK_EQ(store_object_count(&s), (size_t)1);
+    CHECK_STR(slurp(dir + "/b.txt"), "hello");
+    // Hardlinked copies share the first copy's times on disk; the index has each file's own.
+    NodeMeta nm;
+    CHECK(store_lookup(&s, reldir + "/b.txt", &nm) && nm.mtime_ns == 2000000000LL);
+
+    // Touched, same content: timestamps updated, no version created.
+    m.entries[0].mtime_ns = 3000000000LL;
+    store_dir_list(&s, reldir, m, &r);
+    CHECK(r.actions[0] == ACT_NEED_UPLOAD);
+    CHECK(upload(&s, reldir, "a.txt", "hello", 3000000000LL, &a));
+    CHECK(a == ACT_UPDATED);
+    CHECK_EQ(count_entries_with_prefix(dir, "a."), 1);
+    store_close(&s);
+}
+
+static PendingCommit pending(const std::shared_ptr<CommitSink>& sink, SiloStore* s, uint32_t id, const std::string& reldir,
+                             const std::string& name, const std::string& content, int64_t mtime)
+{
+    PendingCommit pc;
+    pc.sink = sink;
+    pc.upload_id = id;
+    pc.reldir = reldir;
+    pc.name = name;
+    pc.size = content.size();
+    pc.sha = sha256_bytes(content.data(), content.size());
+    pc.mtime_ns = mtime;
+    if (store_has_object(s, pc.sha, pc.size)) {
+        pc.data = content;
+    } else {
+        int fd;
+        pc.tmp_path = store_new_tmp(s, &fd);
+        os_write_all(fd, content.data(), content.size());
+        os_close(fd);
+    }
+    return pc;
+}
+
+TEST(store_group_commit)
+{
+    TempDir t;
+    SiloStore s;
+    std::string err;
+    CHECK(store_open(&s, t.path, &err));
+    std::string dir = t.path + "/PC/g";
+    auto sink = std::make_shared<CommitSink>();
+    // More than one batch, with duplicate content inside the same batch.
+    const int N = (int)COMMIT_MAX_FILES + 50;
+    for (int i = 0; i < N; i++)
+        store_queue_commit(&s, pending(sink, &s, (uint32_t)i + 1, "PC/g", "f" + std::to_string(i),
+                                       "content " + std::to_string(i % 600), 1000000000LL + i));
+    // Content already stored: queued without a temp file.
+    store_queue_commit(&s, pending(sink, &s, 9999, "PC/g", "late", "content 7", 5));
+    store_commit_soon(&s);
+    CHECK(store_wait_commits(&s, sink.get(), 30000));
+    std::map<uint32_t, UploadResult> got;
+    for (const UploadResult& r : sink->done) got[r.upload_id] = r;
+    CHECK_EQ(got.size(), (size_t)N + 1);
+    int stored = 0, linked = 0, failed = 0;
+    for (auto& kv : got) {
+        if (!kv.second.ok) failed++;
+        else if (kv.second.action == ACT_NEED_UPLOAD) stored++;
+        else if (kv.second.action == ACT_LINKED) linked++;
+    }
+    CHECK_EQ(failed, 0);
+    CHECK_EQ(stored, 600);
+    CHECK_EQ(linked, N + 1 - 600);
+    CHECK_EQ(store_object_count(&s), (size_t)600);
+    CHECK_STR(slurp(dir + "/f1000"), "content 400");
+    CHECK_STR(slurp(dir + "/late"), "content 7");
+    FileInfo fi;
+    CHECK(os_stat(dir + "/f3", false, &fi) && fi.mtime_ns == 1000000003LL && (fi.mode & 0222) == 0);
+    std::vector<std::string> tmp;
+    os_list_dir(t.path + "/.bups/tmp", &tmp);
+    CHECK_EQ(tmp.size(), (size_t)0);
+
+    // Uploads still queued when the store closes are stored, not lost.
+    auto sink2 = std::make_shared<CommitSink>();
+    store_queue_commit(&s, pending(sink2, &s, 1, "PC/g", "last", "the end", 7));
+    store_close(&s);
+    CHECK_STR(slurp(dir + "/last"), "the end");
+    CHECK_EQ(sink2->pending, (size_t)0);
 }
 
 TEST(store_deletions_are_archived)
@@ -623,24 +797,18 @@ TEST(store_deletions_are_archived)
     NodeMeta nm;
     CHECK(!store_lookup(s, "PC/d/somedir", &nm));
 
-    // Re-created with the same name: no conflict, history preserved.
+    // Re-created with the same name: no conflict, history preserved, and
+    // the known content is linked instead of stored again.
     DirListMsg again;
     again.dir = "/d";
     again.entries.push_back(file_entry("a.txt", 1, 5000000000LL));
     store_dir_list(s, reldir, again, &r);
-    CHECK(r.actions[0] == ACT_NEED_HASH);  // content "a" known
-    HashesMsg hm;
-    hm.dir = "/d";
-    HashItem hi;
-    hi.name = "a.txt";
-    hi.size = 1;
-    hi.mtime_ns = 5000000000LL;
-    hi.sha = sha256_bytes("a", 1);
-    hm.items.push_back(hi);
-    HashResultMsg hr;
-    store_hashes(s, reldir, hm, &hr);
-    CHECK(hr.actions[0] == ACT_LINKED);
+    CHECK(r.actions[0] == ACT_NEED_UPLOAD);  // small file: no hash round trip
+    uint8_t a = 0;
+    CHECK(upload(s, reldir, "a.txt", "a", 5000000000LL, &a));
+    CHECK(a == ACT_LINKED);
     CHECK_STR(slurp(dir + "/a.txt"), "a");
+    CHECK_EQ(count_entries_with_prefix(dir, "a.$"), 1);
     store_close(s);
     delete s;
 }

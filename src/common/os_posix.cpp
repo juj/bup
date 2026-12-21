@@ -1,6 +1,7 @@
 #include "common/os.h"
 
 #include <dirent.h>
+#include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -17,6 +18,8 @@
 #include <sys/vfs.h>
 #include <termios.h>
 #include <unistd.h>
+
+#include <atomic>
 
 // ---- file metadata -----------------------------------------------------------
 
@@ -84,14 +87,22 @@ int os_open_write(const std::string& path, bool must_be_new, int mode)
     return fd;
 }
 
-int os_open_temp(const std::string& dir, const std::string& prefix, std::string* path)
+int os_open_temp(const std::string& dir, const std::string& prefix, std::string* path, int mode)
 {
-    std::string tmpl = dir + "/" + prefix + "XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    int fd = mkostemp(buf.data(), O_CLOEXEC);
-    if (fd >= 0) *path = buf.data();
-    return fd;
+    // mkostemp() always creates 0600; open() takes the mode directly, which
+    // saves a chmod per file when the caller wants it read-only.
+    static std::atomic<uint64_t> counter{0};
+    std::string base = dir + "/" + prefix + std::to_string(getpid()) + "-";
+    for (int i = 0; i < 1000; i++) {
+        std::string p = base + std::to_string(++counter);
+        int fd = open(p.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+        if (fd >= 0) {
+            *path = p;
+            return fd;
+        }
+        if (errno != EEXIST) return -1;
+    }
+    return -1;
 }
 
 int64_t os_read(int fd, void* buf, size_t n)
@@ -118,6 +129,31 @@ bool os_write_all(int fd, const void* data, size_t n)
 
 bool os_fsync(int fd) { return fsync(fd) == 0; }
 void os_close(int fd) { close(fd); }
+
+bool os_sync_files(const std::string& root, const std::vector<std::string>& files)
+{
+    if (files.empty()) return true;
+#ifdef __linux__
+    // One syncfs() writes out everything dirty on the file system, which is
+    // far cheaper than an fsync per file: the journal commits once.
+    int dfd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd >= 0) {
+        int r = syncfs(dfd);
+        close(dfd);
+        if (r == 0) return true;
+    }
+#else
+    (void)root;
+#endif
+    for (const std::string& f : files) {
+        int fd = open(f.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        bool ok = fsync(fd) == 0;
+        close(fd);
+        if (!ok) return false;
+    }
+    return true;
+}
 FILE* os_fopen(const std::string& path, const char* mode) { return fopen(path.c_str(), mode); }
 bool os_fsync_file(FILE* f) { return fsync(fileno(f)) == 0; }
 
@@ -144,8 +180,14 @@ bool os_rename(const std::string& from, const std::string& to) { return rename(f
 
 bool os_rename_noreplace(const std::string& from, const std::string& to)
 {
-    // renameat2(RENAME_NOREPLACE) would close the tiny race, but not every
-    // file system supports it. All writers hold the store lock.
+    // One atomic call where the file system supports it.
+    static std::atomic<bool> noreplace_works{true};
+    if (noreplace_works) {
+        if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0) return true;
+        if (errno != EINVAL && errno != ENOSYS) return false;
+        noreplace_works = false;
+    }
+    // Fallback: a tiny race, harmless because all writers hold the store lock.
     if (os_exists(to)) {
         errno = EEXIST;
         return false;

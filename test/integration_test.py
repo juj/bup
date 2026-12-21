@@ -29,7 +29,8 @@ import unittest
 
 BUP = None
 SILO = None
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
+BIG_SMALL_LIMIT = 64 * 1024  # BUP_SMALL_FILE_MAX: smaller files are never asked for by hash
 WINDOWS = os.name == "nt"
 MAGIC = 0x42555031
 
@@ -87,6 +88,20 @@ class Silo:
                 raise RuntimeError("bups exited: " + self.output())
             time.sleep(0.05)
         raise RuntimeError("bups did not start")
+
+    def kill(self):
+        """Ends the silo abruptly, like a crash (SIGKILL / TerminateProcess)."""
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self.stop()
+
+    def debug_log(self):
+        try:
+            with open(os.path.join(self.home, ".bup", "debug_bups.log")) as f:
+                return f.read()
+        except OSError:
+            return ""
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -403,6 +418,59 @@ class TestBackup(BupTestCase):
         out = mary.bup("backup", cwd=d2).stdout
         self.assertIn("dedup", out)
         self.assertEqual(read(silo.path("MARY", d2, "g.bin")), payload)
+
+    def test_small_files_batched_and_deduplicated(self):
+        # Many small files: sent in batched UPLOAD_SMALL messages without
+        # hash round trips, stored in a few group commits, and identical
+        # contents stored once.
+        silo, client = self.setup_tree()
+        contents = {}
+        for d in range(4):
+            for i in range(100):
+                data = ("content %d\n" % (i % 50)).encode()
+                write(os.path.join(self.data, "d%d" % d, "f%03d.txt" % i), data)
+                contents["d%d/f%03d.txt" % (d, i)] = data
+        big = os.urandom(BIG_SMALL_LIMIT + 1000)
+        write(os.path.join(self.data, "big.bin"), big)
+        write(os.path.join(self.data, "big_copy.bin"), big)
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("402 files", out)
+        for rel, data in contents.items():
+            self.assertEqual(read(silo.path("JOHN", self.data, rel)), data, rel)
+        self.assertEqual(read(silo.path("JOHN", self.data, "big_copy.bin")), big)
+        objects = sum(len(f) for _, _, f in os.walk(os.path.join(silo.root, ".bups", "objects")))
+        self.assertEqual(objects, 51)
+        log = silo.debug_log()
+        self.assertLessEqual(log.count("<- HASHES"), 1)  # only for the large copy
+        self.assertLess(log.count("<- UPLOAD_SMALL"), 50)
+        self.assertGreater(log.count("<- UPLOAD_SMALL"), 0)
+        self.assertLess(log.count("group commit:"), 40)
+
+    def test_silo_killed_during_backup(self):
+        # The silo crashes in the middle of a backup. After a restart the next
+        # backup completes, and every file on the silo has the right content.
+        silo, client = self.setup_tree()
+        for d in range(20):
+            for i in range(300):
+                write(os.path.join(self.data, "d%02d" % d, "f%03d.txt" % i), ("%d/%d " % (d, i)) * (1 + i % 40))
+        p = subprocess.Popen([BUP, "backup"], env=client.env, cwd=self.data, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        deadline = time.time() + 60
+        while "group commit:" not in silo.debug_log() and p.poll() is None and time.time() < deadline:
+            time.sleep(0.01)
+        killed_mid_backup = p.poll() is None
+        silo.kill()
+        p.wait(60)
+        if killed_mid_backup:
+            self.assertNotEqual(p.returncode, 0)
+        silo.start()
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("backup complete", out)
+        for d in range(20):
+            for i in range(300):
+                rel = os.path.join("d%02d" % d, "f%03d.txt" % i)
+                self.assertEqual(read(silo.path("JOHN", self.data, rel)), (("%d/%d " % (d, i)) * (1 + i % 40)).encode())
+        self.assertEqual(listdir(os.path.join(silo.root, ".bups", "tmp")), [])
 
     def test_large_file(self):
         silo, client = self.setup_tree()

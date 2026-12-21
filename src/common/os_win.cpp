@@ -13,6 +13,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
+#include <thread>
+
 #ifndef FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE  // Windows 10 SDK before 19041
 #define FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE 0x00000040
 #endif
@@ -333,7 +336,7 @@ int os_open_write(const std::string& path, bool must_be_new, int mode)
     return fd;
 }
 
-int os_open_temp(const std::string& dir, const std::string& prefix, std::string* path)
+int os_open_temp(const std::string& dir, const std::string& prefix, std::string* path, int)
 {
     static volatile LONG counter;
     for (int i = 0; i < 10000; i++) {
@@ -375,6 +378,37 @@ bool os_write_all(int fd, const void* data, size_t n)
 }
 
 bool os_fsync(int fd) { return _commit(fd) == 0; }
+
+bool os_sync_files(const std::string&, const std::vector<std::string>& files)
+{
+    // Windows cannot flush a whole volume without administrator rights.
+    // Flushing several files at once lets NTFS and the disk combine the
+    // writes, which is much faster than one after another.
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    std::atomic<DWORD> first_error{ERROR_SUCCESS};
+    auto work = [&] {
+        for (size_t i; (i = next++) < files.size();) {
+            HANDLE h = CreateFileW(os_wide_path(files[i]).c_str(), GENERIC_WRITE,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            bool done = h != INVALID_HANDLE_VALUE && FlushFileBuffers(h);
+            DWORD e = done ? ERROR_SUCCESS : GetLastError();
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            if (!done) {
+                DWORD expected = ERROR_SUCCESS;
+                first_error.compare_exchange_strong(expected, e);
+                ok = false;
+            }
+        }
+    };
+    size_t n = files.size() < 8 ? files.size() : 8;
+    std::vector<std::thread> threads;
+    for (size_t t = 1; t < n; t++) threads.emplace_back(work);
+    work();
+    for (std::thread& t : threads) t.join();
+    return ok ? true : fail(first_error);
+}
 void os_close(int fd) { _close(fd); }
 
 FILE* os_fopen(const std::string& path, const char* mode)

@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <chrono>
 
 // ---- small helpers ----------------------------------------------------------
 
@@ -50,12 +51,18 @@ static bool meta_matches(const NodeMeta& m, const WireEntry& e)
 
 // ---- journal --------------------------------------------------------------
 
+// Lines are buffered and handed to the OS once per request or commit batch
+// (journal_flush), not per line. They reach the disk at store_sync().
 static void journal_write(SiloStore* s, const std::string& line)
 {
     if (!s->journal) return;
     fputs(line.c_str(), s->journal);
     fputc('\n', s->journal);
-    fflush(s->journal);
+}
+
+static void journal_flush(SiloStore* s)
+{
+    if (s->journal) fflush(s->journal);
 }
 
 static std::string line_dir(const std::string& rel) { return "D\t" + percent_encode(rel); }
@@ -253,22 +260,36 @@ static bool copy_content(const std::string& src, const std::string& dst)
     return ok;
 }
 
+// Sets the timestamps of a new hardlink to a content object. All links share
+// one inode, so only the first user-visible copy sets them, and existing
+// copies keep theirs. `fresh`: the object was just stored for this file.
+static void set_link_times(const std::string& path, const NodeMeta& m, bool fresh)
+{
+    FileInfo fi;
+    if (fresh || (os_stat(path, false, &fi) && fi.nlink <= 2)) os_set_times(path, m.mtime_ns, m.btime_ns);
+}
+
 // Copies `src` to a new file `dst` (which must not exist), using the cheapest
 // mechanism the filesystem supports. Returns "reflink", "hardlink", "copy" or "".
-static const char* materialize(const std::string& src, const std::string& dst, const NodeMeta& m)
+static const char* materialize(SiloStore* s, const std::string& src, const std::string& dst, const NodeMeta& m,
+                               bool fresh)
 {
     // 1. Reflink: shares data blocks but keeps separate metadata (btrfs, xfs).
-    if (os_reflink(src, dst)) {
-        os_set_readonly(dst);
-        os_set_times(dst, m.mtime_ns, m.btime_ns);
-        return "reflink";
+    if (s->reflink_ok) {
+        if (os_reflink(src, dst)) {
+            os_set_readonly(dst);
+            os_set_times(dst, m.mtime_ns, m.btime_ns);
+            return "reflink";
+        }
+        if (errno != EEXIST && errno != ENOSPC) {
+            // The file system has no reflinks (ext4, NTFS): stop trying.
+            s->reflink_ok = false;
+            LOGI("no reflinks on this file system (%s); using hardlinks", errno_str().c_str());
+        }
     }
     // 2. Hardlink to the content store object.
     if (os_hardlink(src, dst)) {
-        FileInfo fi;
-        // All links share one inode; set the timestamp only for the first
-        // user-visible copy so existing copies keep theirs.
-        if (os_stat(dst, false, &fi) && fi.nlink <= 2) os_set_times(dst, m.mtime_ns, m.btime_ns);
+        set_link_times(dst, m, fresh);
         return "hardlink";
     }
     // 3. Full copy.
@@ -280,7 +301,7 @@ static const char* materialize(const std::string& src, const std::string& dst, c
 
 static std::string partial_name(SiloStore* s, const std::string& dir)
 {
-    return dir + "/.bup-partial-" + std::to_string(os_getpid()) + "-" + std::to_string(++s->tmp_counter);
+    return dir + "/.bup-partial-" + std::to_string(s->pid) + "-" + std::to_string(++s->tmp_counter);
 }
 
 // ---- archiving (versioning) -----------------------------------------------------
@@ -382,23 +403,47 @@ static bool ensure_dir(SiloStore* s, const std::string& rel)
     return true;
 }
 
-// Puts content object `sha` at reldir/name as the current version.
+// Puts content object `sha` at reldir/name as the current version. `fresh`:
+// the object was just stored for this file.
 static bool place_file(SiloStore* s, const std::string& reldir, const std::string& name, const NodeMeta& m,
-                       const char** how)
+                       bool fresh, const char** how)
 {
     std::string dir = disk_path(s, reldir);
-    std::string tmp = partial_name(s, dir);
-    const char* h = materialize(object_path(s, m.sha), tmp, m);
-    if (!*h) {
-        LOGE("cannot materialize %s/%s: %s", dir.c_str(), name.c_str(), errno_str().c_str());
-        return false;
+    std::string path = dir + "/" + name;
+    std::string obj = object_path(s, m.sha);
+    const char* h = "";
+    if (!s->reflink_ok) {
+        // Fast path: link the object straight to its name. link() never
+        // replaces, so the current version is archived first, and anything
+        // untracked in the way is moved aside.
+        auto dit = s->dirs.find(reldir);
+        if (dit != s->dirs.end() && dit->second.count(name)) archive_entry(s, reldir, name);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (os_hardlink(obj, path)) {
+                set_link_times(path, m, fresh);
+                h = "hardlink";
+                break;
+            }
+            if (errno != EEXIST || attempt > 0) break;
+            move_aside_untracked(s, dir, name);
+        }
     }
-    clear_slot(s, reldir, name);
-    // Never replaces: if the old version could not be moved away, keep it.
-    if (!os_rename_noreplace(tmp, dir + "/" + name)) {
-        LOGE("rename into place failed for %s/%s: %s", dir.c_str(), name.c_str(), errno_str().c_str());
-        os_unlink(tmp);
-        return false;
+    if (!*h) {
+        // Reflink, or a copy where hardlinks fail (NTFS allows 1023 links):
+        // build the file under a temporary name, then move it into place.
+        std::string tmp = partial_name(s, dir);
+        h = materialize(s, obj, tmp, m, fresh);
+        if (!*h) {
+            LOGE("cannot materialize %s/%s: %s", dir.c_str(), name.c_str(), errno_str().c_str());
+            return false;
+        }
+        clear_slot(s, reldir, name);
+        // Never replaces: if the old version could not be moved away, keep it.
+        if (!os_rename_noreplace(tmp, path)) {
+            LOGE("rename into place failed for %s/%s: %s", dir.c_str(), name.c_str(), errno_str().c_str());
+            os_unlink(tmp);
+            return false;
+        }
     }
     tree_set_entry(s, rel_join(reldir, name), m);
     journal_write(s, line_entry(rel_join(reldir, name), m));
@@ -418,6 +463,9 @@ static void update_meta(SiloStore* s, const std::string& reldir, const std::stri
 }
 
 // ---- public API -------------------------------------------------------------
+
+static void committer_main(SiloStore* s);
+static void stop_committer(SiloStore* s);
 
 // Stores a symlink as `path`. Windows allows creating symlinks only in
 // Developer Mode or as administrator; otherwise the link is kept as a small
@@ -480,6 +528,17 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
         return false;
     }
     if (!lock_root(s->meta_dir, &s->lock_fd, err)) return false;
+    s->pid = os_getpid();
+    // Create the 256 object subdirectories up front, so storing an object
+    // is a single rename.
+    static const char* hexd = "0123456789abcdef";
+    for (int i = 0; i < 256; i++) {
+        std::string sub = s->objects_dir + "/" + hexd[i >> 4] + hexd[i & 15];
+        if (!os_mkdir(sub, 0700) && errno != EEXIST) {
+            *err = "cannot create " + native_path(sub) + ": " + errno_str();
+            return false;
+        }
+    }
 #ifdef _WIN32
     s->case_sensitive = false;  // see NameLess, whatever the root's own setting
 #else
@@ -522,6 +581,8 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
     scan_objects(s);
     LOGI("store opened: root=%s, %zu journal lines, %zu dirs, %zu objects", s->root.c_str(), lines, s->dirs.size(),
          s->objects.size());
+    s->commit_stop = false;
+    s->committer = std::thread(committer_main, s);
     return true;
 }
 
@@ -536,6 +597,7 @@ void store_sync(SiloStore* s)
 
 void store_close(SiloStore* s)
 {
+    stop_committer(s);
     store_sync(s);
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->journal) fclose(s->journal);
@@ -570,7 +632,10 @@ void store_dir_list(SiloStore* s, const std::string& reldir, const DirListMsg& m
     out->req_id = m.req_id;
     out->archived = 0;
     out->actions.assign(m.entries.size(), ACT_REJECTED);
-    if (!ensure_dir(s, reldir)) return;
+    if (!ensure_dir(s, reldir)) {
+        journal_flush(s);
+        return;
+    }
 
     std::map<std::string, size_t, NameLess> listed;
     std::vector<std::string> names(m.entries.size());
@@ -638,9 +703,13 @@ void store_dir_list(SiloStore* s, const std::string& reldir, const DirListMsg& m
                 tree_remove(s, rel);
                 journal_write(s, "X\t" + percent_encode(rel));
             }
-            out->actions[i] = s->size_counts.count(e.size) ? ACT_NEED_HASH : ACT_NEED_UPLOAD;
+            // Small files come straight away (see BUP_SMALL_FILE_MAX); the
+            // silo deduplicates them when it stores them.
+            bool maybe_dup = e.size >= BUP_SMALL_FILE_MAX && s->size_counts.count(e.size);
+            out->actions[i] = maybe_dup ? ACT_NEED_HASH : ACT_NEED_UPLOAD;
         }
     }
+    journal_flush(s);
 }
 
 void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, HashResultMsg* out)
@@ -648,7 +717,10 @@ void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, H
     std::lock_guard<std::mutex> lk(s->mu);
     out->req_id = m.req_id;
     out->actions.assign(m.items.size(), ACT_REJECTED);
-    if (!ensure_dir(s, reldir)) return;
+    if (!ensure_dir(s, reldir)) {
+        journal_flush(s);
+        return;
+    }
     for (size_t i = 0; i < m.items.size(); i++) {
         const HashItem& h = m.items[i];
         std::string name = escape_component(h.name);
@@ -668,7 +740,7 @@ void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, H
             out->actions[i] = ACT_UPDATED;
         } else if (object_available(s, h.sha, h.size)) {
             const char* how = "";
-            if (place_file(s, reldir, name, nm, &how)) {
+            if (place_file(s, reldir, name, nm, false, &how)) {
                 out->actions[i] = ACT_LINKED;
                 s->stats.files_linked++;
                 LOGD("dedup %s/%s via %s", reldir.c_str(), name.c_str(), how);
@@ -677,47 +749,69 @@ void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, H
             out->actions[i] = ACT_NEED_UPLOAD;
         }
     }
+    journal_flush(s);
 }
 
 std::string store_new_tmp(SiloStore* s, int* fd)
 {
     std::string path;
-    *fd = os_open_temp(s->tmp_dir, "upload-", &path);
+    // Read-only from the start where the OS allows (writes go through *fd),
+    // which saves a chmod per stored file.
+    *fd = os_open_temp(s->tmp_dir, "upload-", &path, 0444);
     return path;
 }
 
-bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::string& name_in, const std::string& tmp_path,
-                         uint64_t size, const Sha256& sha, int64_t mtime_ns, int64_t btime_ns, uint8_t* action,
-                         std::string* err)
+bool store_has_object(SiloStore* s, const Sha256& sha, uint64_t size)
 {
     std::lock_guard<std::mutex> lk(s->mu);
+    auto it = s->objects.find(sha);
+    return it != s->objects.end() && it->second == size;
+}
+
+// Moves the content object into the store if it is new, then places it at
+// reldir/name. Expects the store mutex held and tmp_path's content durable.
+// An empty tmp_path means the content is already in the store.
+static bool commit_locked(SiloStore* s, const std::string& reldir, const std::string& name_in,
+                          const std::string& tmp_path, uint64_t size, const Sha256& sha, int64_t mtime_ns,
+                          int64_t btime_ns, uint8_t* action, std::string* err)
+{
     std::string name = escape_component(name_in);
     if (name.empty()) {
-        os_unlink(tmp_path);
+        if (!tmp_path.empty()) os_unlink(tmp_path);
         *err = "invalid file name";
         return false;
     }
-    if (!ensure_dir(s, reldir)) {
-        os_unlink(tmp_path);
+    // A directory listed in this session exists already; ensure_dir() is
+    // needed only if it is new, or vanished from disk (checked below).
+    if (!s->dirs.count(reldir) && !ensure_dir(s, reldir)) {
+        if (!tmp_path.empty()) os_unlink(tmp_path);
         *err = "cannot create directory";
         return false;
     }
     // Add content to the object store (or drop the duplicate upload).
+    bool fresh = false;
     if (object_available(s, sha, size)) {
-        os_unlink(tmp_path);
+        if (!tmp_path.empty()) os_unlink(tmp_path);
         *action = ACT_LINKED;
+    } else if (tmp_path.empty()) {
+        *err = "content no longer in the silo";
+        return false;
     } else {
         std::string obj = object_path(s, sha);
-        make_dirs(path_dirname(obj), 0700);
-        os_set_readonly(tmp_path);
-        if (!os_rename(tmp_path, obj)) {
+        if (!OS_TEMP_HONORS_MODE) os_set_readonly(tmp_path);
+        bool moved = os_rename(tmp_path, obj);
+        if (!moved && errno == ENOENT) {  // object subdirectory removed by an administrator
+            make_dirs(path_dirname(obj), 0700);
+            moved = os_rename(tmp_path, obj);
+        }
+        if (!moved) {
             *err = "cannot store object: " + errno_str();
             os_unlink(tmp_path);
             return false;
         }
-        os_set_times(obj, mtime_ns, btime_ns);
         objects_add(s, sha, size);
         *action = ACT_NEED_UPLOAD;
+        fresh = true;
     }
 
     NodeMeta nm;
@@ -730,16 +824,174 @@ bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::str
     auto it = children.find(name);
     if (it != children.end() && it->second.type == ENT_FILE && it->second.sha == sha &&
         os_exists(disk_path(s, reldir) + "/" + name)) {
-        update_meta(s, reldir, name, nm);
+        update_meta(s, reldir, name, nm);  // same content, new timestamps
+        *action = ACT_UPDATED;
         return true;
     }
-    if (!place_file(s, reldir, name, nm, nullptr)) {
+    bool placed = place_file(s, reldir, name, nm, fresh, nullptr);
+    if (!placed && !os_is_dir(disk_path(s, reldir))) {
+        // The directory was removed from disk (by an administrator) since it
+        // was listed: ensure_dir() notices that and creates it again.
+        placed = ensure_dir(s, reldir) && place_file(s, reldir, name, nm, fresh, nullptr);
+    }
+    if (!placed) {
         *err = "cannot place file in silo";
         return false;
     }
     s->stats.files_stored++;
     return true;
 }
+
+bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::string& name_in, const std::string& tmp_path,
+                         uint64_t size, const Sha256& sha, int64_t mtime_ns, int64_t btime_ns, uint8_t* action,
+                         std::string* err)
+{
+    std::lock_guard<std::mutex> lk(s->mu);
+    bool ok = commit_locked(s, reldir, name_in, tmp_path, size, sha, mtime_ns, btime_ns, action, err);
+    journal_flush(s);
+    return ok;
+}
+
+// ---- group commit ---------------------------------------------------------------
+
+// Writes `data` to a new temp file and syncs it on its own. Rarely needed:
+// see the caller.
+static std::string write_durable_tmp(SiloStore* s, const std::string& data)
+{
+    int fd;
+    std::string path = store_new_tmp(s, &fd);
+    if (path.empty()) return "";
+    bool ok = os_write_all(fd, data.data(), data.size()) && os_fsync(fd);
+    os_close(fd);
+    if (!ok) {
+        os_unlink(path);
+        return "";
+    }
+    return path;
+}
+
+static void commit_batch(SiloStore* s, std::vector<PendingCommit>& batch)
+{
+    std::vector<std::string> paths;
+    uint64_t bytes = 0;
+    for (const PendingCommit& c : batch) {
+        if (!c.tmp_path.empty()) paths.push_back(c.tmp_path);
+        bytes += c.size;
+    }
+    double t0 = monotonic_seconds();
+    bool synced = os_sync_files(s->root, paths);
+    if (!synced) LOGE("cannot sync %zu uploaded files to disk: %s", paths.size(), errno_str().c_str());
+    double t1 = monotonic_seconds();
+
+    std::vector<UploadResult> results(batch.size());
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        for (size_t i = 0; i < batch.size(); i++) {
+            PendingCommit& c = batch[i];
+            UploadResult& r = results[i];
+            r.upload_id = c.upload_id;
+            if (!synced && !c.tmp_path.empty()) {
+                os_unlink(c.tmp_path);
+                r.message = "silo could not write the file to its disk";
+                continue;
+            }
+            if (c.tmp_path.empty() && !object_available(s, c.sha, c.size)) {
+                // The content was in the store when the upload arrived but is
+                // gone now (removed by an administrator): store our copy.
+                if (c.data.size() == c.size) c.tmp_path = write_durable_tmp(s, c.data);
+                if (c.tmp_path.empty()) {
+                    r.message = "content no longer in the silo";
+                    continue;
+                }
+            }
+            std::string err;
+            if (commit_locked(s, c.reldir, c.name, c.tmp_path, c.size, c.sha, c.mtime_ns, c.btime_ns, &r.action, &err))
+                r.ok = 1;
+            else
+                r.message = err;
+        }
+        journal_flush(s);
+    }
+    LOGD("group commit: %zu files (%s), sync %.0f ms, placing %.0f ms", batch.size(), human_bytes(bytes).c_str(),
+         (t1 - t0) * 1000, (monotonic_seconds() - t1) * 1000);
+
+    for (size_t i = 0; i < batch.size(); i++) {
+        CommitSink* sink = batch[i].sink.get();
+        std::lock_guard<std::mutex> lk(sink->mu);
+        sink->done.push_back(std::move(results[i]));
+        sink->pending--;
+        sink->cv.notify_all();
+    }
+}
+
+static void committer_main(SiloStore* s)
+{
+    std::unique_lock<std::mutex> lk(s->commit_mu);
+    for (;;) {
+        if (s->commit_queue.empty()) {
+            if (s->commit_stop) return;
+            s->commit_urgent = false;
+            s->commit_cv.wait(lk);
+            continue;
+        }
+        double age = monotonic_seconds() - s->commit_oldest;
+        bool due = s->commit_urgent || s->commit_stop || s->commit_queue.size() >= COMMIT_MAX_FILES ||
+                   s->commit_bytes >= COMMIT_MAX_BYTES || age >= COMMIT_MAX_DELAY_S;
+        if (!due) {
+            s->commit_cv.wait_for(lk, std::chrono::duration<double>(COMMIT_MAX_DELAY_S - age));
+            continue;
+        }
+        std::vector<PendingCommit> batch;
+        batch.swap(s->commit_queue);
+        s->commit_bytes = 0;
+        s->commit_urgent = false;
+        lk.unlock();
+        commit_batch(s, batch);
+        lk.lock();
+    }
+}
+
+void store_queue_commit(SiloStore* s, PendingCommit&& item)
+{
+    {
+        std::lock_guard<std::mutex> lk(item.sink->mu);
+        item.sink->pending++;
+    }
+    std::lock_guard<std::mutex> lk(s->commit_mu);
+    bool was_empty = s->commit_queue.empty();
+    if (was_empty) s->commit_oldest = monotonic_seconds();
+    s->commit_bytes += item.size;
+    s->commit_queue.push_back(std::move(item));
+    // Wake the commit thread to start the delay timer, or when a batch is full.
+    if (was_empty || s->commit_queue.size() >= COMMIT_MAX_FILES || s->commit_bytes >= COMMIT_MAX_BYTES)
+        s->commit_cv.notify_one();
+}
+
+void store_commit_soon(SiloStore* s)
+{
+    std::lock_guard<std::mutex> lk(s->commit_mu);
+    s->commit_urgent = true;
+    s->commit_cv.notify_one();
+}
+
+bool store_wait_commits(SiloStore*, CommitSink* sink, int timeout_ms)
+{
+    std::unique_lock<std::mutex> lk(sink->mu);
+    return sink->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), [&] { return sink->pending == 0; });
+}
+
+static void stop_committer(SiloStore* s)
+{
+    if (!s->committer.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(s->commit_mu);
+        s->commit_stop = true;  // the thread commits what is queued, then exits
+        s->commit_cv.notify_one();
+    }
+    s->committer.join();
+}
+
+SiloStore::~SiloStore() { stop_committer(this); }
 
 void store_apply_dir_mtimes(SiloStore* s, std::vector<std::pair<std::string, int64_t>> list)
 {
