@@ -43,7 +43,6 @@ static void usage()
         "  backup [DIR]                  back up DIR (default: current directory) to all silos\n"
         "  backup --all                  back up every registered tree\n"
         "      --silo NAME               only this silo (repeatable)\n"
-        "      --quiet                   do not list unchanged files\n"
         "  status [DIR]                  last backup per silo and files changed since\n"
         "\n"
         "Silos (stored in ~/.bup/config.json):\n"
@@ -57,7 +56,8 @@ static void usage()
         "  silo test [NAME]              check that silos are reachable and the login works\n"
         "\n"
         "Options:\n"
-        "  --verbose                     write a debug log to ~/.bup/debug_bup.log\n"
+        "  --verbose                     also list unchanged files during 'backup', and write\n"
+        "                                a debug log to ~/.bup/debug_bup.log\n"
         "  --version                     print version information\n");
 }
 
@@ -196,16 +196,15 @@ static bool chain_for(const GlobalConfig& g, const std::string& dir, RuleChain* 
 
 // ---- backup -----------------------------------------------------------------
 
-static int cmd_backup(std::vector<std::string>& args)
+static int cmd_backup(std::vector<std::string>& args, bool verbose)
 {
     bool all = take_flag(args, "--all");
-    bool quiet = take_flag(args, "--quiet") || take_flag(args, "-q");
     std::vector<std::string> only;
     std::string v;
     while (take_opt(args, "--silo", &v)) only.push_back(v);
     drop_dashdash(args);
     if (args.size() > 1 || (all && !args.empty())) {
-        fprintf(stderr, "usage: bup backup [DIR | --all] [--silo NAME] [--quiet]\n");
+        fprintf(stderr, "usage: bup [--verbose] backup [DIR | --all] [--silo NAME]\n");
         return 2;
     }
     GlobalConfig g;
@@ -270,7 +269,7 @@ static int cmd_backup(std::vector<std::string>& args)
 
         HashCache cache;
         Printer printer;
-        printer.quiet = quiet;
+        printer.show_unchanged = verbose;
         std::vector<BackupStats> stats(silos.size());
         std::vector<std::thread> threads;
         for (size_t i = 0; i < silos.size(); i++)
@@ -673,7 +672,7 @@ int bup_main(int argc, char** argv)
     args.erase(args.begin());
     LOGI("command: %s", cmd.c_str());
     int rc;
-    if (cmd == "backup") rc = cmd_backup(args);
+    if (cmd == "backup") rc = cmd_backup(args, verbose);
     else if (cmd == "status") rc = cmd_status(args);
     else if (cmd == "include") rc = cmd_include_ignore(true, args);
     else if (cmd == "ignore") rc = cmd_include_ignore(false, args);

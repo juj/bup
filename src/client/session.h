@@ -31,7 +31,7 @@ struct HashCache {
 // Thread-safe console output with a per-silo prefix.
 struct Printer {
     std::mutex mu;
-    bool quiet = false;  // hide "unchanged" lines
+    bool show_unchanged = false;  // list files that needed no transfer (--verbose)
     void line(const std::string& prefix, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
 };
 

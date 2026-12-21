@@ -68,7 +68,9 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-Run either program with `--verbose` to write a debug log to `~/.bup/debug_bup.log`
+`bup backup` lists only the files it uploads, deduplicates or archives; add
+`--verbose` to also list unchanged files. With `--verbose`, either program also
+writes a debug log to `~/.bup/debug_bup.log`
 or `~/.bup/debug_bups.log`. Run `bup --help` or `bups --help` for the
 full list of commands.
 

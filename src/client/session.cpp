@@ -332,7 +332,7 @@ static void handle_dir_result(Session* s, const DirResultMsg& r)
         case ACT_UNCHANGED:
             if (e.w.type != ENT_DIR) {
                 s->st->unchanged++;
-                if (!s->out->quiet) report(s, "unchanged", e);
+                if (s->out->show_unchanged) report(s, "unchanged", e);
             }
             break;
         case ACT_NEED_HASH: job.idx.push_back(i); break;
@@ -366,7 +366,7 @@ static void handle_hash_result(Session* s, const HashResultMsg& r)
         switch (r.actions[k]) {
         case ACT_UPDATED:
             s->st->unchanged++;
-            report(s, "unchanged", e, " (content identical, timestamps updated)");
+            if (s->out->show_unchanged) report(s, "unchanged", e, " (content identical, timestamps updated)");
             break;
         case ACT_LINKED:
             s->st->linked++;

@@ -260,6 +260,21 @@ class TestBackup(BupTestCase):
         self.assertIn("unchanged", out)
         self.assertIn("0 uploaded", out)
 
+    def test_unchanged_files_listed_only_with_verbose(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "a.txt"), "a")
+        write(os.path.join(self.data, "b.txt"), "b")
+        client.bup("backup", cwd=self.data)
+        write(os.path.join(self.data, "b.txt"), "bb")
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertNotIn("unchanged  ", out)
+        self.assertIn("b.txt", out)  # the uploaded file is still listed
+        self.assertIn("1 unchanged", out)  # and counted in the summary
+        out = client.bup("backup", "--verbose", cwd=self.data).stdout
+        self.assertIn("unchanged  " + os.path.join(self.data, "a.txt"), out)
+        out = client.bup("--verbose", "backup", cwd=self.data).stdout
+        self.assertIn("unchanged  " + os.path.join(self.data, "b.txt"), out)
+
     def test_modified_file_keeps_previous_version(self):
         silo, client = self.setup_tree()
         f = os.path.join(self.data, "foo.txt")
@@ -285,7 +300,7 @@ class TestBackup(BupTestCase):
         write(f, "same", mtime=1600000000)
         client.bup("backup", cwd=self.data)
         os.utime(f, (1600009999, 1600009999))
-        out = client.bup("backup", cwd=self.data).stdout
+        out = client.bup("backup", "--verbose", cwd=self.data).stdout
         self.assertIn("timestamps updated", out)
         self.assertEqual(versions(silo.path("JOHN", self.data), "foo"), [])
 
@@ -381,10 +396,10 @@ class TestBackup(BupTestCase):
         for d in range(30):
             for i in range(20):
                 write(os.path.join(self.data, "d%02d" % d, "f%02d.txt" % i), "file %d %d\n" % (d, i))
-        out = client.bup("backup", "--quiet", cwd=self.data).stdout
+        out = client.bup("backup", cwd=self.data).stdout
         self.assertIn("600 files: 600 uploaded", out)
         self.assertEqual(read(silo.path("JOHN", self.data, "d29", "f19.txt")), b"file 29 19\n")
-        out = client.bup("backup", "--quiet", cwd=self.data).stdout
+        out = client.bup("backup", cwd=self.data).stdout
         self.assertIn("0 uploaded", out)
         self.assertIn("600 unchanged", out)
 
@@ -679,7 +694,7 @@ class TestSilosAndSecurity(BupTestCase):
 
         def go(i):
             c, d = clients[i]
-            results[i] = c.bup("backup", "--quiet", cwd=d, check=False)
+            results[i] = c.bup("backup", cwd=d, check=False)
 
         threads = [threading.Thread(target=go, args=(i,)) for i in range(4)]
         for t in threads:
