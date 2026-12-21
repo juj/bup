@@ -6,7 +6,11 @@
 //   "silos": [ { "name": "home", "host": "nas.lan", "port": 47474, "account": "JOHN",
 //                "password": "...", "fingerprint": "SHA256:...", "enabled": true } ],
 //   "global_ignore": ["*.pdb"],          // applied to every backup tree
-//   "roots": ["/home/john/projects"]     // trees created with 'bup include', for 'backup --all'
+//   "roots": ["/home/john/projects"],    // trees created with 'bup include', for 'backup --all'
+//   "schedule": { "enabled": true,        // automatic backups by bup_ui
+//                 "interval_hours": 24,   // back up this often...
+//                 "idle_minutes": 30,     // ...once the user has been idle this long
+//                 "retry_minutes": 60 }   // after a failed run, try again this soon
 // }
 //
 // Per directory tree: <dir>/.bup/config.json
@@ -33,12 +37,20 @@ struct SiloEntry {
     bool enabled = true;
 };
 
+struct ScheduleConfig {
+    bool enabled = true;
+    double interval_hours = 24;
+    int idle_minutes = 30;
+    int retry_minutes = 60;
+};
+
 struct GlobalConfig {
     std::string path;
     std::string machine_name;
     std::vector<SiloEntry> silos;
     std::vector<std::string> global_ignore;
     std::vector<std::string> roots;
+    ScheduleConfig schedule;
     // Directory-level keys of ~/.bup/config.json are preserved untouched.
     std::string extra_json;
 };

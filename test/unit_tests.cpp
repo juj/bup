@@ -6,6 +6,7 @@
 #include "common/wire.h"
 #include "silo/silo_config.h"
 #include "silo/store.h"
+#include "ui/schedule.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -612,6 +613,78 @@ TEST(silo_passwords)
     CHECK(silo_check_password(cfg, "JOHN", "secret"));
     CHECK(!silo_check_password(cfg, "JOHN", "Secret"));
     CHECK(!silo_check_password(cfg, "MARY", "secret"));
+}
+
+// ---- bup_ui schedule ------------------------------------------------------------
+
+static ScheduleInput sched_input()
+{
+    ScheduleInput in;
+    in.cfg.enabled = true;
+    in.cfg.interval_hours = 24;
+    in.cfg.idle_minutes = 30;
+    in.cfg.retry_minutes = 60;
+    in.now = 1000000000;
+    in.have_silos = in.have_trees = true;
+    in.idle_seconds = 3600;
+    return in;
+}
+
+TEST(schedule_preconditions)
+{
+    ScheduleInput in = sched_input();
+    in.cfg.enabled = false;
+    CHECK(!schedule_decide(in).run);
+    in = sched_input();
+    in.have_silos = false;
+    CHECK(!schedule_decide(in).run);
+    in = sched_input();
+    in.have_trees = false;
+    CHECK(!schedule_decide(in).run);
+}
+
+TEST(schedule_interval)
+{
+    ScheduleInput in = sched_input();
+    CHECK(schedule_decide(in).run);  // never backed up: due now
+    in.last_success = in.now - 23 * 3600;
+    ScheduleDecision d = schedule_decide(in);
+    CHECK(!d.run);
+    CHECK_EQ(d.due_at, in.last_success + 24 * 3600);
+    in.last_success = in.now - 24 * 3600;
+    CHECK(schedule_decide(in).run);
+}
+
+TEST(schedule_waits_for_idle_until_overdue)
+{
+    ScheduleInput in = sched_input();
+    in.last_success = in.now - 25 * 3600;
+    in.idle_seconds = 5 * 60;  // user is active
+    ScheduleDecision d = schedule_decide(in);
+    CHECK(!d.run);
+    CHECK(d.reason.find("idle") != std::string::npos);
+    in.idle_seconds = 30 * 60;
+    CHECK(schedule_decide(in).run);
+    in.idle_seconds = -1;  // desktop does not tell: do not wait
+    CHECK(schedule_decide(in).run);
+    in.idle_seconds = 0;
+    in.last_success = in.now - 48 * 3600;  // a full interval late: run anyway
+    CHECK(schedule_decide(in).run);
+    in.last_success = 0;  // never backed up, user active: wait for idle
+    CHECK(!schedule_decide(in).run);
+}
+
+TEST(schedule_retry_after_failure)
+{
+    ScheduleInput in = sched_input();
+    in.last_success = in.now - 30 * 3600;
+    in.last_attempt = in.now - 10 * 60;
+    in.last_attempt_failed = true;
+    ScheduleDecision d = schedule_decide(in);
+    CHECK(!d.run);
+    CHECK_EQ(d.due_at, in.last_attempt + 60 * 60);
+    in.now = in.last_attempt + 60 * 60;
+    CHECK(schedule_decide(in).run);
 }
 
 int main(int argc, char** argv)

@@ -41,6 +41,18 @@ void HashCache::put(const std::string& path, uint64_t size, int64_t mtime_ns, co
     items[path] = Item{size, mtime_ns, sha};
 }
 
+void Printer::emit(const std::string& text, bool is_error)
+{
+    std::lock_guard<std::mutex> lk(mu);
+    if (sink) {
+        sink(text, is_error);
+        return;
+    }
+    FILE* f = is_error ? stderr : stdout;
+    fprintf(f, "%s\n", text.c_str());
+    fflush(f);
+}
+
 void Printer::line(const std::string& prefix, const char* fmt, ...)
 {
     char buf[4096];
@@ -48,9 +60,17 @@ void Printer::line(const std::string& prefix, const char* fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    std::lock_guard<std::mutex> lk(mu);
-    printf("%s%s\n", prefix.c_str(), buf);
-    fflush(stdout);
+    emit(prefix + buf, false);
+}
+
+void Printer::error(const char* fmt, ...)
+{
+    char buf[4096];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    emit(buf, true);
 }
 
 static bool hello(Conn* c, const SiloEntry& silo, std::string* silo_name, std::string* err)
@@ -165,6 +185,7 @@ struct Hasher {
     std::deque<HashDone> done;
     int busy = 0;
     bool stop = false;
+    const std::atomic<bool>* cancel = nullptr;
     const ScanResult* scan = nullptr;
     HashCache* cache = nullptr;
     std::thread th;
@@ -195,6 +216,10 @@ static void hasher_main(Hasher* h)
         d.msg.dir = dj.dir;
         for (size_t i : job.idx) {
             const LocalEntry& e = dj.entries[i];
+            if (h->cancel && *h->cancel) {
+                d.failed.push_back(i);
+                continue;
+            }
             HashItem it;
             it.name = e.w.name;
             it.size = e.w.size;
@@ -248,6 +273,7 @@ struct Session {
     std::map<uint32_t, std::pair<size_t, size_t>> uploads_in_flight;
     CurrentUpload cur;
     std::string fatal;
+    const std::atomic<bool>* cancel = nullptr;
 
     // Same-content files inside one backup run: when the silo asks for a file
     // whose size matches an upload already under way, wait for that upload
@@ -561,6 +587,7 @@ static void run_loop(Session* s)
         if (bad) s->fatal = s->conn.err;
         // Frames received before a disconnect (e.g. an ERROR) were handled above.
         if (!io_ok && s->fatal.empty()) s->fatal = s->conn.err;
+        if (s->cancel && *s->cancel && s->fatal.empty()) s->fatal = "backup cancelled";
 
         uint64_t bytes = s->conn.bytes_sent + s->conn.bytes_received;
         if (bytes != last_bytes || hashing) {
@@ -576,7 +603,8 @@ static void run_loop(Session* s)
     }
 }
 
-void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st)
+void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st,
+                    const std::atomic<bool>* cancel)
 {
     *st = BackupStats();
     st->started_ns = now_ns();
@@ -595,6 +623,7 @@ void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* ca
     s->out = out;
     s->st = st;
     s->prefix = "[" + silo.name + "] ";
+    s->cancel = cancel;
     std::string silo_name;
     LOGI("backup of %s to silo %s (%s:%u)", scan.top.c_str(), silo.name.c_str(), silo.host.c_str(), silo.port);
     if (!silo_connect(silo, ctx, &s->conn, &silo_name, &err)) {
@@ -609,6 +638,7 @@ void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* ca
 
     s->hasher.scan = &scan;
     s->hasher.cache = cache;
+    s->hasher.cancel = cancel;
     s->hasher.th = std::thread(hasher_main, &s->hasher);
 
     run_loop(s);

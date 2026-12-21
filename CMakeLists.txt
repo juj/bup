@@ -44,6 +44,7 @@ add_library(bup_client_lib STATIC
   src/client/rules.cpp
   src/client/scan.cpp
   src/client/session.cpp
+  src/client/backup_run.cpp
   src/client/commands.cpp
 )
 target_link_libraries(bup_client_lib PUBLIC bup_common nlohmann_json::nlohmann_json)
@@ -54,10 +55,33 @@ target_link_libraries(bups PRIVATE bups_lib)
 add_executable(bup src/client/client_main.cpp)
 target_link_libraries(bup PRIVATE bup_client_lib)
 
+# bup_ui: tray daemon + settings window (GTK 3). Optional: skipped when GTK is missing.
+find_package(PkgConfig)
+if(PkgConfig_FOUND)
+  pkg_check_modules(GTK3 IMPORTED_TARGET gtk+-3.0)
+endif()
+
+# Scheduling logic without GTK, so the unit tests can cover it.
+add_library(bup_ui_core STATIC src/ui/schedule.cpp)
+target_link_libraries(bup_ui_core PUBLIC bup_client_lib)
+
+if(GTK3_FOUND)
+  add_executable(bup_ui
+    src/ui/bup_ui_main.cpp
+    src/ui/app.cpp
+    src/ui/panel.cpp
+    src/ui/tray.cpp
+    src/ui/idle.cpp
+  )
+  target_link_libraries(bup_ui PRIVATE bup_ui_core PkgConfig::GTK3)
+else()
+  message(STATUS "GTK 3 not found (apt install libgtk-3-dev): bup_ui will not be built")
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
   add_executable(bup_unit_tests test/unit_tests.cpp)
-  target_link_libraries(bup_unit_tests PRIVATE bups_lib bup_client_lib)
+  target_link_libraries(bup_unit_tests PRIVATE bups_lib bup_client_lib bup_ui_core)
   add_test(NAME unit_tests COMMAND bup_unit_tests)
 
   find_package(Python3 COMPONENTS Interpreter)
@@ -65,5 +89,10 @@ if(BUILD_TESTING)
     add_test(NAME integration_tests
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/integration_test.py
               --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
+    if(TARGET bup_ui)
+      add_test(NAME ui_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test.py
+                --ui $<TARGET_FILE:bup_ui> --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
+    endif()
   endif()
 endif()

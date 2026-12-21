@@ -53,6 +53,14 @@ bool load_global_config(GlobalConfig* cfg, std::string* err)
         cfg->machine_name = j.value("machine_name", local_hostname());
         cfg->global_ignore = string_list(j, "global_ignore");
         cfg->roots = string_list(j, "roots");
+        cfg->schedule = ScheduleConfig();
+        if (j.contains("schedule") && j["schedule"].is_object()) {
+            const json& s = j["schedule"];
+            cfg->schedule.enabled = s.value("enabled", cfg->schedule.enabled);
+            cfg->schedule.interval_hours = s.value("interval_hours", cfg->schedule.interval_hours);
+            cfg->schedule.idle_minutes = s.value("idle_minutes", cfg->schedule.idle_minutes);
+            cfg->schedule.retry_minutes = s.value("retry_minutes", cfg->schedule.retry_minutes);
+        }
         cfg->silos.clear();
         if (j.contains("silos") && j["silos"].is_array()) {
             for (auto& s : j["silos"]) {
@@ -68,7 +76,7 @@ bool load_global_config(GlobalConfig* cfg, std::string* err)
             }
         }
         json extra = j;
-        for (const char* k : {"machine_name", "global_ignore", "roots", "silos"}) extra.erase(k);
+        for (const char* k : {"machine_name", "global_ignore", "roots", "silos", "schedule"}) extra.erase(k);
         cfg->extra_json = extra.dump();
     } catch (const std::exception& e) {
         *err = "invalid " + cfg->path + ": " + e.what();
@@ -83,6 +91,10 @@ bool save_global_config(const GlobalConfig& cfg, std::string* err)
     j["machine_name"] = cfg.machine_name;
     j["global_ignore"] = cfg.global_ignore;
     j["roots"] = cfg.roots;
+    j["schedule"] = {{"enabled", cfg.schedule.enabled},
+                     {"interval_hours", cfg.schedule.interval_hours},
+                     {"idle_minutes", cfg.schedule.idle_minutes},
+                     {"retry_minutes", cfg.schedule.retry_minutes}};
     j["silos"] = json::array();
     for (const SiloEntry& s : cfg.silos)
         j["silos"].push_back({{"name", s.name},

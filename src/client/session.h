@@ -7,6 +7,8 @@
 
 #include <stdint.h>
 
+#include <atomic>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -28,11 +30,15 @@ struct HashCache {
     void put(const std::string& path, uint64_t size, int64_t mtime_ns, const Sha256& sha);
 };
 
-// Thread-safe console output with a per-silo prefix.
+// Thread-safe progress output with a per-silo prefix. Without a sink, lines
+// go to stdout and errors to stderr; the UI installs a sink instead.
 struct Printer {
     std::mutex mu;
     bool show_unchanged = false;  // list files that needed no transfer (--verbose)
+    std::function<void(const std::string& line, bool is_error)> sink;
     void line(const std::string& prefix, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
+    void error(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+    void emit(const std::string& text, bool is_error);
 };
 
 struct BackupStats {
@@ -61,5 +67,6 @@ void silo_disconnect(Conn* c);
 // Fetches the certificate fingerprint of a silo without logging in.
 bool silo_probe_fingerprint(const std::string& host, uint16_t port, std::string* fingerprint, std::string* err);
 
-// Runs a full backup of `scan` to one silo.
-void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st);
+// Runs a full backup of `scan` to one silo. Setting *cancel aborts it.
+void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st,
+                    const std::atomic<bool>* cancel = nullptr);

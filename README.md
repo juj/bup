@@ -11,8 +11,9 @@ This repository contains, for Linux:
 |---------|------|
 | `bups`  | silo server daemon plus administration commands |
 | `bup`   | command line client: choose what to back up, run backups, show status |
+| `bup_ui` | backup daemon with a tray icon and a settings window (GTK 3) |
 
-The tray UI (`bup_ui`) and Windows/macOS support are not implemented yet.
+Windows and macOS support are not implemented yet.
 
 ## Building
 
@@ -20,11 +21,12 @@ Requirements on Ubuntu 24.04:
 
 ```sh
 sudo apt install g++ cmake ninja-build libssl-dev nlohmann-json3-dev
+sudo apt install libgtk-3-dev xvfb   # for bup_ui and its tests; skipped when missing
 ```
 
 ```sh
 cmake -S . -B build -G Ninja
-ninja -C build                 # -> build/bup, build/bups
+ninja -C build                 # -> build/bup, build/bups, build/bup_ui
 cd build && ctest --output-on-failure
 ```
 
@@ -73,6 +75,49 @@ WantedBy=multi-user.target
 writes a debug log to `~/.bup/debug_bup.log`
 or `~/.bup/debug_bups.log`. Run `bup --help` or `bups --help` for the
 full list of commands.
+
+## The tray daemon: bup_ui
+
+`bup_ui` keeps backups running in the background and shows their state as a
+tray icon. Run `bup_ui --install` once to add it to the applications menu and
+start it at login. `--uninstall` removes both.
+
+* **Tray icon:** green ✓ means every silo has a recent backup. Blue ↑ means
+  a backup is running. Orange ! means a backup is overdue or was never made.
+  Red ! means the last backup failed. Grey means nothing is set up yet.
+* **Menu:** the first lines show each silo's state, for example
+  "Silo home: Last successful backup 2026-12-21 12:00". Next come how many
+  trees are selected for backup and when the next backup runs, or that one
+  is in progress. Below them are *Open*, *Silos…*, *Backup schedule…*,
+  *Backup now* (or *Cancel backup* during a run) and *Quit*.
+* **Window:** has four tabs. *Status* shows the silos and live backup output.
+  *Silos* adds and edits silos; a new silo shows its certificate
+  fingerprint for confirmation, then tests the login. *Backup trees* adds
+  folders, edits their include/ignore rules and the global ignore list.
+  *Schedule* sets automatic backups, the interval, idle detection and
+  starting at login. Closing the window keeps bup running in the tray.
+* **Schedule:** the default is a backup every 24 hours. A due backup waits
+  until the session has been idle for 30 minutes, measured with GNOME
+  Mutter's IdleMonitor, falling back to `org.freedesktop.ScreenSaver`. If
+  the user never steps away, the backup runs anyway once it is a full
+  interval late. After a failure, bup retries after `retry_minutes` (60).
+  The settings live under `"schedule"` in `~/.bup/config.json`.
+* **Sharing with the CLI:** the CLI and `bup_ui` use the same configuration,
+  logs and a `~/.bup/backup.lock`, so only one backup runs at a time. Changes
+  made with `bup` show up in the tray within one scheduling tick (30 s).
+* **Single instance:** starting `bup_ui` again opens the running instance's
+  window. `--verbose` writes `~/.bup/debug_bup_ui.log`.
+
+**Desktop integration:** the icon uses the StatusNotifierItem D-Bus
+protocol, and its menu uses `com.canonical.dbusmenu`. Both are implemented
+directly with GDBus, without libayatana. Ubuntu's
+GNOME shows such icons through its preinstalled AppIndicator extension, and
+KDE and most other desktops support them natively. Click behaviour follows
+each desktop. On Ubuntu's GNOME, a click opens the menu, a double-click
+opens the window, and GNOME does not show tooltips. On KDE, a left click opens
+the window and a right click opens the menu. If no tray host is present,
+`bup_ui` still runs backups on schedule, and running `bup_ui` again
+opens the window.
 
 ## Choosing what to back up
 
@@ -175,6 +220,13 @@ serves each client from its own thread, sharing one locked in-memory index.
   certificate pinning, protocol and OS mismatch, path-escape attempts,
   ransomware-style overwrites, multiple silos with one down, concurrent
   clients, `status`, `--all`, and the debug logs.
+* `test/ui_test.py` starts `bup_ui` on a private D-Bus session bus and
+  Xvfb. A fake StatusNotifierWatcher plays the desktop's tray host. The
+  test checks icon registration and properties, and the menu contents. It
+  checks *Backup now* (files arrive on a real silo), scheduled and repeated
+  backups, failure display and retry back-off, Quit, Activate, single
+  instance hand-over, outside config changes, and `--install`.
+* The scheduling rules are unit tested in `unit_tests.cpp`.
 
 Run it directly with
 `python3 test/integration_test.py --bup build/bup --silo build/bups`.

@@ -16,6 +16,7 @@
 
 #include <stdint.h>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -41,7 +42,9 @@ struct ScanResult {
     std::vector<std::string> notes;  // skipped special files etc.
 };
 
-bool scan_tree(const std::string& top, const RuleChain& chain, ScanResult* out, std::string* err);
+// Setting *cancel stops the walk; scan_tree then fails with "cancelled".
+bool scan_tree(const std::string& top, const RuleChain& chain, ScanResult* out, std::string* err,
+               const std::atomic<bool>* cancel = nullptr);
 
 // Reads mount points from /proc/self/mountinfo.
 std::vector<std::string> list_mount_points();

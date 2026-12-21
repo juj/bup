@@ -75,6 +75,7 @@ struct ScanCtx {
     std::string top;
     std::set<std::string> mounts;
     ScanResult* out;
+    const std::atomic<bool>* cancel = nullptr;
 };
 
 static void note(ScanCtx* cx, const std::string& msg)
@@ -86,6 +87,7 @@ static void note(ScanCtx* cx, const std::string& msg)
 
 static void scan_dir(ScanCtx* cx, const std::string& dir, RuleChain& chain, int64_t dir_mtime)
 {
+    if (cx->cancel && *cx->cancel) return;
     size_t levels_before = chain.levels.size();
     std::string err;
     if (dir != cx->top && !rules_push_dir(&chain, dir, &err)) note(cx, err + " (rules of this directory ignored)");
@@ -187,7 +189,8 @@ static void scan_dir(ScanCtx* cx, const std::string& dir, RuleChain& chain, int6
     chain.levels.resize(levels_before);
 }
 
-bool scan_tree(const std::string& top_in, const RuleChain& chain_in, ScanResult* out, std::string* err)
+bool scan_tree(const std::string& top_in, const RuleChain& chain_in, ScanResult* out, std::string* err,
+               const std::atomic<bool>* cancel)
 {
     std::string top = normalize_path(top_in);
     struct statx sx;
@@ -198,10 +201,15 @@ bool scan_tree(const std::string& top_in, const RuleChain& chain_in, ScanResult*
     ScanCtx cx;
     cx.top = top;
     cx.out = out;
+    cx.cancel = cancel;
     for (const std::string& m : list_mount_points())
         if (m != top) cx.mounts.insert(m);
     out->top = top;
     RuleChain chain = chain_in;
     scan_dir(&cx, top, chain, ts_ns(sx.stx_mtime));
+    if (cancel && *cancel) {
+        *err = "backup cancelled";
+        return false;
+    }
     return true;
 }
