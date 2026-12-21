@@ -11,8 +11,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <functional>
 #include <string>
@@ -72,30 +70,38 @@ struct Registrar {
 
 // ---- temp dir helper ----------------------------------------------------------
 
+static void remove_tree(const std::string& dir)
+{
+    std::vector<std::string> names;
+    os_list_dir(dir, &names);
+    for (const std::string& n : names) {
+        FileInfo fi;
+        std::string p = dir + "/" + n;
+        if (os_stat(p, false, &fi) && fi.kind == FK_DIR) remove_tree(p);
+        else os_unlink(p);
+    }
+    if (!os_rmdir(dir)) fprintf(stderr, "cleanup of %s failed\n", dir.c_str());
+}
+
 struct TempDir {
     std::string path;
     TempDir()
     {
-        char tmpl[] = "/tmp/bup_unit_XXXXXX";
-        const char* base = getenv("TMPDIR");
-        std::string t = std::string(base && *base ? base : "/tmp") + "/bup_unit_XXXXXX";
-        std::vector<char> buf(t.begin(), t.end());
-        buf.push_back('\0');
-        path = mkdtemp(buf.data()) ? buf.data() : mkdtemp(tmpl);
+        static int counter = 0;
+        std::string base;
+        for (const char* v : {"TMPDIR", "TEMP"})
+            if (base.empty()) base = os_env(v);
+        path = normalize_path(base.empty() ? "/tmp" : base) + "/bup_unit_" + std::to_string(os_getpid()) + "_" +
+               std::to_string(counter++);
+        if (!os_mkdir(path, 0700)) {
+            fprintf(stderr, "cannot create %s: %s\n", path.c_str(), errno_str().c_str());
+            exit(2);
+        }
     }
-    ~TempDir()
-    {
-        std::string cmd = "chmod -R u+w '" + path + "' 2>/dev/null; rm -rf '" + path + "'";
-        if (system(cmd.c_str()) != 0) fprintf(stderr, "cleanup of %s failed\n", path.c_str());
-    }
+    ~TempDir() { remove_tree(path); }
 };
 
-
-static bool exists(const std::string& p)
-{
-    struct stat st;
-    return lstat(p.c_str(), &st) == 0;
-}
+static bool exists(const std::string& p) { return os_exists(p); }
 
 static std::string slurp(const std::string& p)
 {
@@ -121,8 +127,13 @@ TEST(versioned_names)
 
 TEST(paths)
 {
-    CHECK_STR(normalize_path("/a/./b/../c/"), "/a/c");
-    CHECK_STR(normalize_path("/../.."), "/");
+#ifdef _WIN32
+    std::string drive = os_cwd().substr(0, 2);  // "/a" means the current drive
+#else
+    std::string drive;
+#endif
+    CHECK_STR(normalize_path("/a/./b/../c/"), drive + "/a/c");
+    CHECK_STR(normalize_path("/../.."), drive + "/");
     CHECK(path_is_within("/a/b", "/a"));
     CHECK(path_is_within("/a", "/a"));
     CHECK(!path_is_within("/ab", "/a"));
@@ -131,7 +142,107 @@ TEST(paths)
     CHECK_STR(relative_path("/a", "/a/x"), "x");
     CHECK_STR(path_dirname("/a"), "/");
     CHECK_STR(path_basename("/a/b.txt"), "b.txt");
+    CHECK_STR(path_below("/a/b/c", "/a"), "b/c");
+    CHECK_STR(path_below("/a/b", "/"), "a/b");
+    CHECK(path_chain("/a/b") == (std::vector<std::string>{"/", "/a", "/a/b"}));
+    CHECK_STR(wire_path("/home/john"), "/home/john");
 }
+
+#ifdef _WIN32
+TEST(windows_paths)
+{
+    CHECK_STR(normalize_path("c:\\Users\\.\\x\\..\\john\\"), "C:/Users/john");
+    CHECK_STR(normalize_path("C:\\"), "C:/");
+    CHECK_STR(normalize_path("C:/.."), "C:/");
+    CHECK_STR(normalize_path("Z:"), "Z:/");
+    CHECK_STR(normalize_path("\\\\?\\C:\\a"), "C:/a");
+    CHECK_STR(normalize_path("\\\\srv\\share\\..\\x"), "//srv/share/x");
+    CHECK_STR(native_path("C:/a/b"), "C:\\a\\b");
+    CHECK_STR(path_dirname("C:/a"), "C:/");
+    CHECK_STR(path_dirname("C:/"), "C:/");
+    CHECK_STR(path_dirname("//srv/share/x"), "//srv/share");
+    CHECK_STR(path_dirname("//srv/share"), "//srv/share");
+    CHECK_STR(path_join("C:/", "a"), "C:/a");
+    CHECK(is_root_path("C:/") && is_root_path("//srv/share") && !is_root_path("C:/a"));
+    CHECK(path_is_within("C:/a/b", "C:/") && path_is_within("c:/USERS/x", "C:/Users") && path_is_within("C:/a", "/"));
+    CHECK(!path_is_within("C:/ab", "C:/a") && !path_is_within("D:/a", "C:/"));
+    CHECK(path_equal("C:/\xC3\x84.txt", "c:/\xC3\xA4.TXT"));
+    CHECK_STR(path_below("C:/a/b", "C:/"), "a/b");
+    CHECK_STR(wire_path("C:/Users/john"), "/C/Users/john");
+    CHECK_STR(wire_path("C:/"), "/C");
+    CHECK_STR(wire_path("//srv/share/x"), "/UNC/srv/share/x");
+    CHECK(path_chain("C:/a/b") == (std::vector<std::string>{"C:/", "C:/a", "C:/a/b"}));
+}
+
+TEST(windows_name_escaping)
+{
+    CHECK_STR(escape_component("a:b\\c<d>?*|\"\t"), "a_b_c_d______");
+    CHECK_STR(escape_component("name."), "name_");
+    CHECK_STR(escape_component("name "), "name_");
+    CHECK_STR(escape_component("..."), ".._");
+    CHECK_STR(escape_component("NUL"), "_NUL");
+    CHECK_STR(escape_component("com1.txt"), "_com1.txt");
+    CHECK_STR(escape_component("console.txt"), "console.txt");
+    CHECK(!valid_account_name("nul") && !valid_account_name("john."));
+    std::string euro200;
+    for (int i = 0; i < 200; i++) euro200 += "\xE2\x82\xAC";
+    CHECK_STR(escape_component(euro200), euro200);  // 200 UTF-16 units, 600 bytes
+    CHECK_STR(escape_component(euro200 + euro200), "");
+    CHECK_STR(fit_component(euro200 + std::string(100, 'x')),
+              euro200.substr(0, 155 * 3) + std::string(100, 'x'));
+}
+
+TEST(windows_rules_ignore_case)
+{
+    RuleChain chain;
+    RuleLevel g;
+    g.base = "/";
+    g.ignore = {"*.PDB", "c:/tmp/x"};
+    chain.levels.push_back(g);
+    RuleLevel root;
+    root.base = "C:/Work";
+    root.include = {"*"};
+    root.ignore = {"Build/"};
+    chain.levels.push_back(root);
+    CHECK(rules_is_included(chain, "C:/Work/a/b.txt"));
+    CHECK(rules_is_ignored(chain, "C:/Work/a.pdb", false));
+    CHECK(rules_is_ignored(chain, "C:/work/build", true));
+    CHECK(rules_is_ignored(chain, "C:/Tmp/X", false));
+    CHECK(!rules_is_included(chain, "D:/Work/a.txt"));
+}
+
+TEST(store_ignores_case_on_windows)
+{
+    TempDir t;
+    SiloStore s;
+    std::string err;
+    CHECK(store_open(&s, t.path, &err));
+    DirListMsg m;
+    m.dir = "/C/Data";
+    WireEntry e;
+    e.name = "Foo.txt";
+    e.size = 0;
+    e.mtime_ns = 5;
+    m.entries.push_back(e);
+    e.name = "FOO.TXT";  // possible in a case-sensitive (WSL) folder
+    m.entries.push_back(e);
+    DirResultMsg r;
+    store_dir_list(&s, "PC/C/Data", m, &r);
+    CHECK(r.actions[0] == ACT_NEED_UPLOAD && r.actions[1] == ACT_REJECTED);
+    int fd;
+    std::string tmp = store_new_tmp(&s, &fd);
+    os_close(fd);
+    uint8_t a;
+    CHECK(store_commit_upload(&s, "PC/C/Data", "Foo.txt", tmp, 0, sha256_bytes("", 0), 5, 0, &a, &err));
+    // The same folder and file spelled differently are the same entry.
+    m.entries.resize(1);
+    m.entries[0].name = "foo.TXT";
+    store_dir_list(&s, "PC/c/DATA", m, &r);
+    CHECK(r.actions[0] == ACT_UNCHANGED);
+    CHECK_EQ(r.archived, 0u);
+    store_close(&s);
+}
+#endif
 
 TEST(escaping)
 {
@@ -331,8 +442,8 @@ static bool upload(SiloStore* s, const std::string& reldir, const std::string& n
     int fd;
     std::string tmp = store_new_tmp(s, &fd);
     if (tmp.empty()) return false;
-    if (write(fd, content.data(), content.size()) != (ssize_t)content.size()) return false;
-    close(fd);
+    if (!os_write_all(fd, content.data(), content.size())) return false;
+    os_close(fd);
     uint8_t a;
     std::string err;
     bool ok = store_commit_upload(s, reldir, name, tmp, content.size(), sha256_bytes(content.data(), content.size()),
@@ -344,11 +455,10 @@ static bool upload(SiloStore* s, const std::string& reldir, const std::string& n
 static int count_entries_with_prefix(const std::string& dir, const std::string& prefix)
 {
     int n = 0;
-    FILE* p = popen(("ls -a '" + dir + "'").c_str(), "r");
-    char line[4096];
-    while (p && fgets(line, sizeof line, p))
-        if (strncmp(line, prefix.c_str(), prefix.size()) == 0) n++;
-    if (p) pclose(p);
+    std::vector<std::string> names;
+    os_list_dir(dir, &names);
+    for (const std::string& name : names)
+        if (name.compare(0, prefix.size(), prefix) == 0) n++;
     return n;
 }
 
@@ -382,9 +492,9 @@ TEST(store_upload_version_and_dedup)
     CHECK(r.actions.size() == 1 && r.actions[0] == ACT_NEED_UPLOAD);
     CHECK(upload(s, reldir, "foo.txt", "hello", 1000000000LL));
     CHECK_STR(slurp(dir + "/foo.txt"), "hello");
-    struct stat st;
-    CHECK(stat((dir + "/foo.txt").c_str(), &st) == 0 && (st.st_mode & 0222) == 0);  // read-only
-    CHECK_EQ((int64_t)st.st_mtime, (int64_t)1);
+    FileInfo fi;
+    CHECK(os_stat(dir + "/foo.txt", false, &fi) && (fi.mode & 0222) == 0);  // read-only
+    CHECK_EQ(fi.mtime_ns, (int64_t)1000000000LL);
 
     // Same metadata again: unchanged.
     store_dir_list(s, reldir, m, &r);
@@ -499,6 +609,11 @@ TEST(store_deletions_are_archived)
 
 TEST(store_journal_persists)
 {
+#ifdef _WIN32
+    const char* LINK = "l ink";  // control characters are not possible in names
+#else
+    const char* LINK = "l\tink";
+#endif
     TempDir t;
     std::string err;
     {
@@ -512,7 +627,7 @@ TEST(store_journal_persists)
         CHECK(upload(&s, "PC/x", "f", "abc", 7));
         WireEntry l;
         l.type = ENT_SYMLINK;
-        l.name = "l\tink";
+        l.name = LINK;
         l.target = "f";
         m.entries.push_back(l);
         store_dir_list(&s, "PC/x", m, &r);
@@ -525,7 +640,7 @@ TEST(store_journal_persists)
         NodeMeta nm;
         CHECK(store_lookup(&s, "PC/x/f", &nm));
         CHECK(nm.size == 3 && nm.mtime_ns == 7 && nm.sha == sha256_bytes("abc", 3));
-        CHECK(store_lookup(&s, "PC/x/l\tink", &nm));
+        CHECK(store_lookup(&s, std::string("PC/x/") + LINK, &nm));
         CHECK(nm.type == ENT_SYMLINK && nm.target == "f");
         DirListMsg m;
         m.dir = "/x";
@@ -594,14 +709,13 @@ TEST(store_gc)
     }
     uint64_t removed, bytes;
     CHECK(store_gc(t.path, &removed, &bytes, &err));
-    struct stat st;
-    stat((t.path + "/PC/x/f").c_str(), &st);
+    FileInfo fi;
+    CHECK(os_stat(t.path + "/PC/x/f", false, &fi));
     // With hardlinks nothing is collectable while the backup exists.
-    if (st.st_nlink == 2) CHECK_EQ(removed, (uint64_t)0);
-    chmod((t.path + "/PC/x").c_str(), 0755);
-    unlink((t.path + "/PC/x/f").c_str());
+    if (fi.nlink == 2) CHECK_EQ(removed, (uint64_t)0);
+    CHECK(os_unlink(t.path + "/PC/x/f"));
     CHECK(store_gc(t.path, &removed, &bytes, &err));
-    if (st.st_nlink == 2) CHECK_EQ(removed, (uint64_t)1);
+    if (fi.nlink == 2) CHECK_EQ(removed, (uint64_t)1);
 }
 
 // ---- silo accounts ------------------------------------------------------------

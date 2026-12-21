@@ -1,6 +1,8 @@
 // Developer debug log: ~/.bup/debug_{tool}.log, enabled with --verbose.
 #pragma once
 
+#include "common/os.h"
+
 #include <string>
 
 enum LogLevel { LOG_DEBUG = 0, LOG_INFO = 1, LOG_WARN = 2, LOG_ERROR = 3 };
@@ -12,7 +14,7 @@ void log_close();
 bool log_enabled();
 std::string log_file_path();
 
-void log_msg(LogLevel level, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+void log_msg(LogLevel level, const char* fmt, ...) BUP_PRINTF(2, 3);
 
 #define LOGD(...) do { if (log_enabled()) log_msg(LOG_DEBUG, __VA_ARGS__); } while (0)
 #define LOGI(...) do { if (log_enabled()) log_msg(LOG_INFO, __VA_ARGS__); } while (0)

@@ -2,8 +2,6 @@
 #include "common/util.h"
 #include "common/wire.h"
 
-#include <sys/stat.h>
-
 #include <nlohmann/json.hpp>
 
 using json = nlohmann::json;
@@ -12,8 +10,8 @@ std::string global_config_path() { return bup_home_dir() + "/config.json"; }
 
 bool has_bup_dir(const std::string& dir)
 {
-    struct stat st;
-    return lstat(path_join(dir, ".bup").c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    FileInfo fi;
+    return os_stat(path_join(dir, ".bup"), false, &fi) && fi.kind == FK_DIR;
 }
 
 static std::vector<std::string> string_list(const json& j, const char* key)
@@ -37,7 +35,7 @@ static bool parse_file(const std::string& path, json* j, bool* exists, std::stri
         *j = text.find_first_not_of(" \t\r\n") == std::string::npos ? json::object() : json::parse(text);
         if (!j->is_object()) throw std::runtime_error("top level must be an object");
     } catch (const std::exception& e) {
-        *err = "invalid " + path + ": " + e.what();
+        *err = "invalid " + native_path(path) + ": " + e.what();
         return false;
     }
     return true;
@@ -52,7 +50,8 @@ bool load_global_config(GlobalConfig* cfg, std::string* err)
     try {
         cfg->machine_name = j.value("machine_name", local_hostname());
         cfg->global_ignore = string_list(j, "global_ignore");
-        cfg->roots = string_list(j, "roots");
+        cfg->roots.clear();
+        for (const std::string& r : string_list(j, "roots")) cfg->roots.push_back(normalize_path(r));
         cfg->schedule = ScheduleConfig();
         if (j.contains("schedule") && j["schedule"].is_object()) {
             const json& s = j["schedule"];
@@ -79,7 +78,7 @@ bool load_global_config(GlobalConfig* cfg, std::string* err)
         for (const char* k : {"machine_name", "global_ignore", "roots", "silos", "schedule"}) extra.erase(k);
         cfg->extra_json = extra.dump();
     } catch (const std::exception& e) {
-        *err = "invalid " + cfg->path + ": " + e.what();
+        *err = "invalid " + native_path(cfg->path) + ": " + e.what();
         return false;
     }
     return true;
@@ -90,7 +89,8 @@ bool save_global_config(const GlobalConfig& cfg, std::string* err)
     json j = cfg.extra_json.empty() ? json::object() : json::parse(cfg.extra_json);
     j["machine_name"] = cfg.machine_name;
     j["global_ignore"] = cfg.global_ignore;
-    j["roots"] = cfg.roots;
+    j["roots"] = json::array();
+    for (const std::string& r : cfg.roots) j["roots"].push_back(native_path(r));
     j["schedule"] = {{"enabled", cfg.schedule.enabled},
                      {"interval_hours", cfg.schedule.interval_hours},
                      {"idle_minutes", cfg.schedule.idle_minutes},
@@ -107,7 +107,7 @@ bool save_global_config(const GlobalConfig& cfg, std::string* err)
     make_dirs(path_dirname(cfg.path), 0700);
     // Holds silo passwords: owner-only.
     if (!write_file_atomic(cfg.path, j.dump(2) + "\n", 0600)) {
-        *err = "cannot write " + cfg.path + ": " + errno_str();
+        *err = "cannot write " + native_path(cfg.path) + ": " + errno_str();
         return false;
     }
     return true;
@@ -135,15 +135,18 @@ bool save_dir_config(const DirConfig& cfg, std::string* err)
     j["include"] = cfg.include;
     j["ignore"] = cfg.ignore;
     std::string bupdir = path_join(cfg.dir, ".bup");
+    bool created = !os_exists(bupdir);
     if (!make_dirs(bupdir, 0755)) {
-        *err = "cannot create " + bupdir + ": " + errno_str();
+        *err = "cannot create " + native_path(bupdir) + ": " + errno_str();
         return false;
     }
+    if (created) os_set_hidden(bupdir);
     // ~/.bup/config.json also holds silo passwords; keep it private.
-    struct stat st;
-    int mode = stat(cfg.path.c_str(), &st) == 0 ? (int)(st.st_mode & 0777) : 0644;
+    FileInfo fi;
+    int mode = os_stat(cfg.path, true, &fi) ? fi.mode : 0644;
+    if (path_equal(cfg.path, global_config_path())) mode = 0600;
     if (!write_file_atomic(cfg.path, j.dump(2) + "\n", mode)) {
-        *err = "cannot write " + cfg.path + ": " + errno_str();
+        *err = "cannot write " + native_path(cfg.path) + ": " + errno_str();
         return false;
     }
     return true;

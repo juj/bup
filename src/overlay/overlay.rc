@@ -1,0 +1,3 @@
+// Icon order matters: Explorer refers to them by index (see overlay.cpp).
+1 ICON "ok.ico"
+2 ICON "pending.ico"

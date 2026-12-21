@@ -30,7 +30,7 @@ private:
 Sha256 sha256_bytes(const void* data, size_t len);
 
 // Hashes a file's content. `size_out` receives the number of bytes hashed.
-// `follow_symlinks` = false opens with O_NOFOLLOW. Returns false on I/O error.
+// `follow_symlinks` = false fails on symlinks. Returns false on I/O error.
 bool sha256_file(const std::string& path, Sha256* out, uint64_t* size_out, bool follow_symlinks);
 
 struct Sha256Hash {

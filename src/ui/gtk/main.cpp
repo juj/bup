@@ -4,6 +4,7 @@
 #include "common/wire.h"
 #include "ui/app.h"
 #include "ui/panel.h"
+#include "ui/platform.h"
 #include "ui/tray.h"
 
 #include <signal.h>
@@ -17,6 +18,31 @@
 #include <gtk/gtk.h>
 
 static const char* APP_ID = "io.github.juj.bup";
+static GApplication* g_app;
+
+// ---- ui/platform.h -----------------------------------------------------------------
+
+void ui_post(std::function<void()> fn)
+{
+    g_idle_add(
+        [](gpointer p) -> gboolean {
+            auto* f = (std::function<void()>*)p;
+            (*f)();
+            delete f;
+            return G_SOURCE_REMOVE;
+        },
+        new std::function<void()>(std::move(fn)));
+}
+
+void ui_pump_events()
+{
+    while (g_main_context_iteration(nullptr, FALSE)) {
+    }
+}
+
+void ui_quit() { g_application_quit(g_app); }
+
+// ---------------------------------------------------------------------------------
 
 static void usage()
 {
@@ -152,6 +178,7 @@ int main(int argc, char** argv)
 
     GApplicationFlags flags = screenshot_dir.empty() ? G_APPLICATION_DEFAULT_FLAGS : G_APPLICATION_NON_UNIQUE;
     a->gtk = gtk_application_new(APP_ID, flags);
+    g_app = G_APPLICATION(a->gtk);
     g_signal_connect(a->gtk, "startup", G_CALLBACK(on_startup), a);
     g_signal_connect(a->gtk, "activate", G_CALLBACK(on_activate), a);
 

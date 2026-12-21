@@ -558,4 +558,3 @@ void tray_set_tooltip(Tray* t, const std::string& title, const std::string& text
 }
 
 bool tray_is_registered(Tray* t) { return t->registered; }
-std::string tray_bus_name(Tray* t) { return t->bus_name; }

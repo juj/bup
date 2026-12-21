@@ -6,12 +6,15 @@
 //     symlinks; symlinks to files outside the tree are deep-copied (the
 //     target's content is backed up under the link's name); symlinks to
 //     directories outside the tree are not followed
-//   * directory symlinks and mount points are never followed
-//   * devices, FIFOs, sockets and sparse files are skipped
+//   * directory symlinks and mount points (Windows: also junctions) are never
+//     followed
+//   * devices, FIFOs, sockets and sparse files are skipped, and so are
+//     cloud-only files (OneDrive etc.), which reading would download
 //   * '.bup' directories are never backed up
 #pragma once
 
 #include "client/rules.h"
+#include "common/os.h"
 #include "common/wire.h"
 
 #include <stdint.h>
@@ -46,5 +49,6 @@ struct ScanResult {
 bool scan_tree(const std::string& top, const RuleChain& chain, ScanResult* out, std::string* err,
                const std::atomic<bool>* cancel = nullptr);
 
-// Reads mount points from /proc/self/mountinfo.
-std::vector<std::string> list_mount_points();
+// True if a file named `path` with metadata `fi` would be part of a backup:
+// a regular file (not sparse or cloud-only) or a symlink, selected by `chain`.
+bool scan_selects(const RuleChain& chain, const std::string& path, const FileInfo& fi);

@@ -10,12 +10,9 @@
 #include "common/util.h"
 #include "common/wire.h"
 
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <map>
@@ -113,7 +110,7 @@ static bool load_global(GlobalConfig* g)
 
 static std::string cwd()
 {
-    return normalize_path(".");
+    return user_path(".");
 }
 
 // ---- backup -----------------------------------------------------------------
@@ -134,7 +131,7 @@ static int cmd_backup(std::vector<std::string>& args, bool verbose)
     if (!load_global(&g)) return 1;
     std::vector<std::string> targets;
     if (all) targets = registered_trees(g);
-    else targets.push_back(args.empty() ? cwd() : normalize_path(args[0]));
+    else targets.push_back(args.empty() ? cwd() : user_path(args[0]));
 
     Printer printer;
     printer.show_unchanged = verbose;
@@ -153,7 +150,7 @@ static int cmd_status(std::vector<std::string>& args)
         fprintf(stderr, "usage: bup status [DIR]\n");
         return 2;
     }
-    std::string dir = args.empty() ? cwd() : normalize_path(args[0]);
+    std::string dir = args.empty() ? cwd() : user_path(args[0]);
     GlobalConfig g;
     if (!load_global(&g)) return 1;
     RuleChain chain;
@@ -163,8 +160,8 @@ static int cmd_status(std::vector<std::string>& args)
         return 1;
     }
     std::string root = tree_root_for(dir);
-    printf("Backup tree: %s\n", root.c_str());
-    if (dir != root) printf("Directory:   %s\n", dir.c_str());
+    printf("Backup tree: %s\n", native_path(root).c_str());
+    if (dir != root) printf("Directory:   %s\n", native_path(dir).c_str());
 
     std::vector<json> logs = read_logs_for(dir);
     std::vector<std::string> names;
@@ -210,7 +207,7 @@ static int cmd_status(std::vector<std::string>& args)
         for (const LocalEntry& e : dj.entries) {
             if (e.w.type == ENT_DIR) continue;
             int64_t changed = std::max(e.w.mtime_ns, e.ctime_ns);
-            if (any_never || changed >= oldest_success) pending.push_back(e.local_path);
+            if (any_never || changed >= oldest_success) pending.push_back(native_path(e.local_path));
         }
     printf("%llu files (%s) selected for backup.\n", (unsigned long long)scan.files, human_bytes(scan.bytes).c_str());
     if (pending.empty()) {
@@ -241,7 +238,7 @@ static int cmd_include_ignore(bool include, std::vector<std::string>& args)
     bool global = !include && take_flag(args, "--global");
     std::string dir = cwd();
     std::string d;
-    if (take_opt(args, "--dir", &d)) dir = normalize_path(d);
+    if (take_opt(args, "--dir", &d)) dir = user_path(d);
     drop_dashdash(args);
     if (args.empty()) {
         fprintf(stderr, "usage: bup %s PATTERN...\n", include ? "include" : "ignore [--global]");
@@ -256,7 +253,7 @@ static int cmd_include_ignore(bool include, std::vector<std::string>& args)
             fprintf(stderr, "bup: %s\n", err.c_str());
             return 1;
         }
-        for (const std::string& p : args) printf("ignoring '%s' in all backup trees (%s)\n", p.c_str(), g.path.c_str());
+        for (const std::string& p : args) printf("ignoring '%s' in all backup trees (%s)\n", p.c_str(), native_path(g.path).c_str());
         return 0;
     }
     DirConfig dc;
@@ -278,9 +275,10 @@ static int cmd_include_ignore(bool include, std::vector<std::string>& args)
         return 1;
     }
     for (const std::string& p : args)
-        printf("%s '%s' (%s)\n", include ? "including" : "ignoring", p.c_str(), dc.path.c_str());
+        printf("%s '%s' (%s)\n", include ? "including" : "ignoring", p.c_str(), native_path(dc.path).c_str());
 
-    if (include && std::find(g.roots.begin(), g.roots.end(), dir) == g.roots.end()) {
+    if (include && std::none_of(g.roots.begin(), g.roots.end(),
+                                [&](const std::string& r) { return path_equal(r, dir); })) {
         // Reload: when dir is $HOME, the save above rewrote ~/.bup/config.json.
         if (!load_global(&g)) return 1;
         g.roots.push_back(dir);
@@ -288,13 +286,14 @@ static int cmd_include_ignore(bool include, std::vector<std::string>& args)
             fprintf(stderr, "bup: %s\n", err.c_str());
             return 1;
         }
-        printf("registered backup tree %s\n", dir.c_str());
+        printf("registered backup tree %s\n", native_path(dir).c_str());
     }
     if (!include) {
         RuleChain chain;
         rules_build_chain(dir, g.global_ignore, &chain, &err);
         if (!chain.has_includes())
-            printf("note: %s is not inside a backup tree yet; use 'bup include' to select files\n", dir.c_str());
+            printf("note: %s is not inside a backup tree yet; use 'bup include' to select files\n",
+                   native_path(dir).c_str());
     }
     return 0;
 }
@@ -303,7 +302,7 @@ static int cmd_roots()
 {
     GlobalConfig g;
     if (!load_global(&g)) return 1;
-    for (const std::string& r : g.roots) printf("%s%s\n", r.c_str(), has_bup_dir(r) ? "" : "  (missing)");
+    for (const std::string& r : g.roots) printf("%s%s\n", native_path(r).c_str(), has_bup_dir(r) ? "" : "  (missing)");
     return 0;
 }
 
@@ -338,14 +337,9 @@ static bool parse_host_port(const std::string& s, std::string* host, uint16_t* p
 
 static bool ask_yes(const char* question)
 {
-    FILE* tty = fopen("/dev/tty", "r+");
-    if (!tty) return false;
-    fprintf(tty, "%s [y/N] ", question);
-    fflush(tty);
-    char buf[16] = {0};
-    bool yes = fgets(buf, sizeof buf, tty) && (buf[0] == 'y' || buf[0] == 'Y');
-    fclose(tty);
-    return yes;
+    std::string answer;
+    return os_prompt((std::string(question) + " [y/N] ").c_str(), true, &answer) && !answer.empty() &&
+           (answer[0] == 'y' || answer[0] == 'Y');
 }
 
 static int silo_add(std::vector<std::string>& args)
@@ -488,7 +482,8 @@ static int cmd_silo(std::vector<std::string>& args)
 
 int bup_main(int argc, char** argv)
 {
-    std::vector<std::string> args(argv + 1, argv + argc);
+    os_init_process();
+    std::vector<std::string> args = os_args(argc, argv);
     // Global options are recognized before the command name.
     bool verbose = false;
     while (!args.empty() && args[0].size() > 1 && args[0][0] == '-') {
@@ -510,7 +505,6 @@ int bup_main(int argc, char** argv)
         return 2;
     }
     log_init("bup", verbose);
-    signal(SIGPIPE, SIG_IGN);
     std::string cmd = args[0];
     args.erase(args.begin());
     LOGI("command: %s", cmd.c_str());

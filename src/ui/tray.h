@@ -1,9 +1,13 @@
-// System tray icon via the StatusNotifierItem D-Bus protocol, with its menu
-// exported over com.canonical.dbusmenu. This is what GNOME (Ubuntu's
-// AppIndicator extension), KDE and most other Linux desktops display.
+// System tray icon with a menu.
 //
-// On GNOME a click opens the menu and a double-click calls Activate; on KDE
-// a left click calls Activate and a right click opens the menu.
+// Linux (gtk/tray.cpp): the StatusNotifierItem D-Bus protocol, with the menu
+// exported over com.canonical.dbusmenu. This is what GNOME (Ubuntu's
+// AppIndicator extension), KDE and most other Linux desktops display. On
+// GNOME a click opens the menu and a double-click calls Activate; on KDE a
+// left click calls Activate and a right click opens the menu.
+//
+// Windows (win/tray.cpp): a notification area icon. A left click activates,
+// a right click opens the menu.
 #pragma once
 
 #include <functional>
@@ -42,9 +46,8 @@ void tray_set_menu(Tray* t, const std::vector<TrayMenuItem>& items);
 void tray_set_icon(Tray* t, TrayIconState state);
 void tray_set_tooltip(Tray* t, const std::string& title, const std::string& text);
 
-// True once a StatusNotifierWatcher (the tray host) accepted the icon.
+// True once the tray host accepted the icon.
 bool tray_is_registered(Tray* t);
-std::string tray_bus_name(Tray* t);
 
 // Renders the icon for `state` at `size` pixels to a PNG (for screenshots).
 bool tray_save_icon_png(TrayIconState state, int size, const char* path);

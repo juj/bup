@@ -91,8 +91,9 @@ bool rule_matches(const std::string& pattern_in, const std::string& base, const 
     }
     if (pattern.empty()) return false;
     if (dir_only && !is_dir) return false;
-    if (!path_is_within(abs_path, base) || abs_path == base) return false;
-    std::string rel = base == "/" ? abs_path.substr(1) : abs_path.substr(base.size() + 1);
+    if (!path_is_within(abs_path, base) || path_equal(abs_path, base)) return false;
+    std::string rel = os_fold_case(path_below(abs_path, base));
+    pattern = os_fold_case(pattern);
     bool anchored = pattern.find('/') != std::string::npos;
     if (anchored) {
         if (pattern[0] == '/') pattern.erase(0, 1);
@@ -133,7 +134,7 @@ bool rules_is_included(const RuleChain& chain, const std::string& abs_path)
             bool neg = !raw.empty() && raw[0] == '!';
             std::string pat = neg ? raw.substr(1) : raw;
             bool m = rule_matches(pat, l.base, abs_path, false);
-            for (std::string d = path_dirname(abs_path); !m && d != l.base && path_is_within(d, l.base);
+            for (std::string d = path_dirname(abs_path); !m && !path_equal(d, l.base) && path_is_within(d, l.base);
                  d = path_dirname(d))
                 m = rule_matches(pat, l.base, d, true);
             if (m) state = neg ? -1 : 1;
@@ -164,11 +165,7 @@ bool rules_build_chain(const std::string& dir, const std::vector<std::string>& g
     g.base = "/";
     g.ignore = global_ignore;
     chain->levels.push_back(g);
-    std::string cur = "/";
-    if (!rules_push_dir(chain, cur, err)) return false;
-    for (const std::string& comp : split_path(dir)) {
-        cur = path_join(cur, comp);
-        if (!rules_push_dir(chain, cur, err)) return false;
-    }
+    for (const std::string& d : path_chain(dir))
+        if (!rules_push_dir(chain, d, err)) return false;
     return true;
 }

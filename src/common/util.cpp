@@ -1,35 +1,25 @@
 #include "common/util.h"
 
 #include <errno.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
-std::string home_dir()
-{
-    const char* h = getenv("HOME");
-    if (h && *h) return h;
-    struct passwd* pw = getpwuid(getuid());
-    if (pw && pw->pw_dir) return pw->pw_dir;
-    return "/tmp";
-}
+#include <algorithm>
+#include <chrono>
 
-std::string bup_home_dir() { return home_dir() + "/.bup"; }
+std::string home_dir() { return os_home_dir(); }
+
+std::string bup_home_dir() { return path_join(home_dir(), ".bup"); }
 
 bool make_dirs(const std::string& path, int mode)
 {
     if (path.empty()) return false;
-    struct stat st;
-    if (stat(path.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+    if (os_exists(path)) return os_is_dir(path);
     std::string parent = path_dirname(path);
     if (parent != path && !parent.empty()) make_dirs(parent, mode);
-    if (mkdir(path.c_str(), mode) == 0) return true;
-    return errno == EEXIST && stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    if (os_mkdir(path, mode)) return true;
+    return errno == EEXIST && os_is_dir(path);
 }
 
 std::vector<std::string> split_path(const std::string& path)
@@ -45,16 +35,63 @@ std::vector<std::string> split_path(const std::string& path)
     return out;
 }
 
+#ifdef _WIN32
+static bool is_drive(const std::string& p)
+{
+    return p.size() >= 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z'));
+}
+#endif
+
+// Length of the root prefix of an absolute path: "/" -> 1, "C:/x" -> 3,
+// "//server/share/x" -> 14. 0 for relative paths.
+static size_t root_length(const std::string& p)
+{
+#ifdef _WIN32
+    if (is_drive(p)) return p.size() >= 3 && p[2] == '/' ? 3 : 0;
+    if (p.size() > 2 && p[0] == '/' && p[1] == '/' && p[2] != '/') {
+        size_t s = p.find('/', 2);
+        if (s == std::string::npos) return p.size();
+        size_t e = p.find('/', s + 1);
+        return e == std::string::npos ? p.size() : e;
+    }
+#endif
+    return !p.empty() && p[0] == '/' ? 1 : 0;
+}
+
+bool is_absolute_path(const std::string& path) { return root_length(path) > 0; }
+
+bool is_root_path(const std::string& path) { return !path.empty() && root_length(path) == path.size(); }
+
 std::string normalize_path(const std::string& in)
 {
     std::string path = in;
-    if (path.empty() || path[0] != '/') {
-        char buf[PATH_MAX];
-        if (!getcwd(buf, sizeof buf)) return in;
-        path = std::string(buf) + "/" + path;
+#ifdef _WIN32
+    std::replace(path.begin(), path.end(), '\\', '/');
+    if (path.compare(0, 8, "//?/UNC/") == 0) path = "//" + path.substr(8);
+    else if (path.compare(0, 4, "//?/") == 0) path = path.substr(4);
+    std::string cwd = os_cwd();
+    if (is_drive(path)) {
+        if (path[0] >= 'a') path[0] = (char)(path[0] - 'a' + 'A');
+        if (path.size() == 2 || path[2] != '/') {
+            // "C:foo" is relative to the current directory if that is on C:.
+            bool same = is_drive(cwd) && cwd[0] == path[0];
+            path = path_join(same && path.size() > 2 ? cwd : path.substr(0, 2) + "/", path.substr(2));
+        }
+    } else if (root_length(path) <= 1) {
+        size_t rl = root_length(cwd);
+        if (!path.empty() && path[0] == '/') path = cwd.substr(0, rl) + "/" + path;
+        else path = cwd + "/" + path;
     }
+#else
+    if (path.empty() || path[0] != '/') {
+        std::string cwd = os_cwd();
+        if (cwd.empty()) return in;
+        path = cwd + "/" + path;
+    }
+#endif
+    size_t rl = root_length(path);
     std::vector<std::string> parts;
-    for (const std::string& c : split_path(path)) {
+    for (const std::string& c : split_path(path.substr(rl))) {
         if (c == ".") continue;
         if (c == "..") {
             if (!parts.empty()) parts.pop_back();
@@ -62,10 +99,12 @@ std::string normalize_path(const std::string& in)
         }
         parts.push_back(c);
     }
-    std::string out;
-    for (const std::string& c : parts) out += "/" + c;
-    return out.empty() ? "/" : out;
+    std::string out = path.substr(0, rl);
+    for (const std::string& c : parts) out = path_join(out, c);
+    return out;
 }
+
+std::string user_path(const std::string& path) { return os_true_path(normalize_path(path)); }
 
 std::string path_join(const std::string& a, const std::string& b)
 {
@@ -77,10 +116,11 @@ std::string path_join(const std::string& a, const std::string& b)
 
 std::string path_dirname(const std::string& path)
 {
+    size_t rl = root_length(path);
+    if (rl == path.size()) return path;  // the parent of a root is itself
     size_t p = path.find_last_of('/');
     if (p == std::string::npos) return "";
-    if (p == 0) return "/";
-    return path.substr(0, p);
+    return path.substr(0, std::max(p, rl));
 }
 
 std::string path_basename(const std::string& path)
@@ -89,19 +129,54 @@ std::string path_basename(const std::string& path)
     return p == std::string::npos ? path : path.substr(p + 1);
 }
 
+bool path_equal(const std::string& a, const std::string& b) { return a == b || os_fold_case(a) == os_fold_case(b); }
+
 bool path_is_within(const std::string& path, const std::string& root)
 {
-    if (root == "/") return !path.empty() && path[0] == '/';
-    if (path.size() < root.size()) return false;
-    if (path.compare(0, root.size(), root) != 0) return false;
-    return path.size() == root.size() || path[root.size()] == '/';
+    if (root == "/") return is_absolute_path(path);
+    if (root.empty() || path.size() < root.size()) return false;
+    if (path.size() > root.size() && root.back() != '/' && path[root.size()] != '/') return false;
+    return path.compare(0, root.size(), root) == 0 || path_equal(path.substr(0, root.size()), root);
+}
+
+std::string path_below(const std::string& path, const std::string& root)
+{
+    if (root == "/") return !path.empty() && path[0] == '/' ? path.substr(1) : path;
+    if (path.size() <= root.size()) return "";
+    return path.substr(root.back() == '/' ? root.size() : root.size() + 1);
+}
+
+std::vector<std::string> path_chain(const std::string& dir)
+{
+    std::vector<std::string> out;
+    size_t rl = root_length(dir);
+    std::string cur = dir.substr(0, rl);
+    out.push_back(cur);
+    for (const std::string& comp : split_path(dir.substr(rl))) {
+        cur = path_join(cur, comp);
+        out.push_back(cur);
+    }
+    return out;
+}
+
+std::string wire_path(const std::string& path)
+{
+#ifdef _WIN32
+    if (is_drive(path)) {
+        std::string out = "/" + path.substr(0, 1) + path.substr(2);
+        if (out.back() == '/') out.pop_back();
+        return out;
+    }
+    if (path.compare(0, 2, "//") == 0) return "/UNC" + path.substr(1);
+#endif
+    return path;
 }
 
 std::string relative_path(const std::string& from_dir, const std::string& to)
 {
     std::vector<std::string> a = split_path(from_dir), b = split_path(to);
     size_t common = 0;
-    while (common < a.size() && common < b.size() && a[common] == b[common]) common++;
+    while (common < a.size() && common < b.size() && path_equal(a[common], b[common])) common++;
     std::string out;
     for (size_t i = common; i < a.size(); i++) out += out.empty() ? ".." : "/..";
     for (size_t i = common; i < b.size(); i++) out += (out.empty() ? "" : "/") + b[i];
@@ -111,7 +186,7 @@ std::string relative_path(const std::string& from_dir, const std::string& to)
 std::string version_timestamp(time_t t)
 {
     struct tm tm;
-    localtime_r(&t, &tm);
+    os_localtime(t, &tm);
     char buf[32];
     strftime(buf, sizeof buf, "%Y-%m-%d-%H%M%S", &tm);
     return buf;
@@ -138,13 +213,62 @@ std::string versioned_dir_name(const std::string& name, const std::string& ts, i
     return name + version_tag(ts, counter);
 }
 
+static const size_t MAX_COMPONENT = 255;
+
+// Length in the units the file system counts: bytes, or UTF-16 on Windows.
+static size_t component_length(const std::string& name)
+{
+#ifdef _WIN32
+    size_t n = 0;
+    for (unsigned char c : name) n += (c & 0xC0) == 0x80 ? 0 : c >= 0xF0 ? 2 : 1;
+    return n;
+#else
+    return name.size();
+#endif
+}
+
+std::string fit_component(const std::string& name)
+{
+    if (component_length(name) <= MAX_COMPONENT) return name;
+    std::string out = name;
+#ifdef _WIN32
+    while (component_length(out) > MAX_COMPONENT) {
+        size_t n = 1;
+        while (n < out.size() && ((unsigned char)out[n] & 0xC0) == 0x80) n++;
+        out.erase(0, n);
+    }
+#else
+    out = out.substr(out.size() - MAX_COMPONENT);
+#endif
+    return out;
+}
+
+#ifdef _WIN32
+// NUL, CON, COM1, ... also with an extension ("nul.txt").
+static bool is_device_name(const std::string& name)
+{
+    std::string stem = os_fold_case(name.substr(0, name.find('.')));
+    while (!stem.empty() && stem.back() == ' ') stem.pop_back();
+    if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" || stem == "conin$" || stem == "conout$")
+        return true;
+    return stem.size() == 4 && (stem.compare(0, 3, "com") == 0 || stem.compare(0, 3, "lpt") == 0) && stem[3] >= '0' &&
+           stem[3] <= '9';
+}
+#endif
+
 std::string escape_component(const std::string& name)
 {
     if (name.empty() || name == "." || name == "..") return "";
     std::string out = name;
     for (char& c : out)
         if (c == '/' || c == '\0') c = '_';
-    if (out.size() > 255) return "";
+#ifdef _WIN32
+    for (char& c : out)
+        if ((unsigned char)c < 0x20 || strchr("<>:\"\\|?*", c)) c = '_';
+    if (out.back() == '.' || out.back() == ' ') out.back() = '_';
+    if (is_device_name(out)) out = "_" + out;
+#endif
+    if (component_length(out) > MAX_COMPONENT) return "";
     return out;
 }
 
@@ -156,7 +280,8 @@ bool valid_account_name(const std::string& name)
                   c == '-' || c == '.';
         if (!ok) return false;
     }
-    return true;
+    // The account names a directory in the silo root.
+    return escape_component(name) == name;
 }
 
 std::string hex_encode(const uint8_t* data, size_t len)
@@ -248,7 +373,7 @@ std::string format_local_time(int64_t unix_seconds)
 {
     time_t t = (time_t)unix_seconds;
     struct tm tm;
-    localtime_r(&t, &tm);
+    os_localtime(t, &tm);
     char buf[32];
     strftime(buf, sizeof buf, "%Y-%m-%d %H:%M:%S", &tm);
     return buf;
@@ -256,79 +381,58 @@ std::string format_local_time(int64_t unix_seconds)
 
 int64_t now_ns()
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    using namespace std::chrono;
+    return (int64_t)duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
 }
 
 int64_t now_seconds() { return (int64_t)time(nullptr); }
 
 double monotonic_seconds()
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec + ts.tv_nsec / 1e9;
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
 bool read_whole_file(const std::string& path, std::string* out)
 {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    int fd = os_open_read(path, true);
     if (fd < 0) return false;
     out->clear();
     char buf[65536];
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) {
-            close(fd);
-            return false;
-        }
-        if (n == 0) break;
-        out->append(buf, (size_t)n);
-    }
-    close(fd);
-    return true;
+    int64_t n;
+    while ((n = os_read(fd, buf, sizeof buf)) > 0) out->append(buf, (size_t)n);
+    os_close(fd);
+    return n == 0;
 }
 
 bool write_file_atomic(const std::string& path, const std::string& data, int mode)
 {
-    std::string tmp = path + ".tmp." + std::to_string(getpid());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    std::string tmp = path + ".tmp." + std::to_string(os_getpid());
+    os_unlink(tmp);  // left over from a crash
+    int fd = os_open_write(tmp, true, mode);
     if (fd < 0) return false;
-    size_t off = 0;
-    while (off < data.size()) {
-        ssize_t n = write(fd, data.data() + off, data.size() - off);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            close(fd);
-            unlink(tmp.c_str());
-            return false;
-        }
-        off += (size_t)n;
+    bool ok = os_write_all(fd, data.data(), data.size());
+    if (ok) os_fsync(fd);
+    os_close(fd);
+    if (ok) ok = os_rename(tmp, path);
+    if (!ok) {
+        int e = errno;
+        os_unlink(tmp);
+        errno = e;
     }
-    fchmod(fd, mode);
-    fsync(fd);
-    close(fd);
-    if (rename(tmp.c_str(), path.c_str()) != 0) {
-        unlink(tmp.c_str());
-        return false;
-    }
-    return true;
+    return ok;
 }
 
 std::string local_hostname()
 {
-    char buf[256] = {0};
-    if (gethostname(buf, sizeof buf - 1) != 0 || !buf[0]) return "localhost";
-    std::string s = buf;
+    std::string s = os_hostname();
+    if (s.empty()) return "localhost";
     size_t dot = s.find('.');
     if (dot != std::string::npos && dot > 0) s = s.substr(0, dot);
     return s;
 }
 
-std::string errno_str() { return strerror(errno); }
-
-#include <termios.h>
+std::string errno_str() { return os_error_str(); }
 
 bool read_password(const char* prompt, bool from_stdin, std::string* out)
 {
@@ -339,21 +443,5 @@ bool read_password(const char* prompt, bool from_stdin, std::string* out)
         if (!out->empty() && out->back() == '\r') out->pop_back();
         return !(c == EOF && out->empty());
     }
-    FILE* tty = fopen("/dev/tty", "r+");
-    if (!tty) return false;
-    fputs(prompt, tty);
-    fflush(tty);
-    struct termios old, noecho;
-    bool have_term = tcgetattr(fileno(tty), &old) == 0;
-    if (have_term) {
-        noecho = old;
-        noecho.c_lflag &= ~(tcflag_t)ECHO;
-        tcsetattr(fileno(tty), TCSAFLUSH, &noecho);
-    }
-    int c;
-    while ((c = fgetc(tty)) != EOF && c != '\n') out->push_back((char)c);
-    if (have_term) tcsetattr(fileno(tty), TCSAFLUSH, &old);
-    fputc('\n', tty);
-    fclose(tty);
-    return c != EOF || !out->empty();
+    return os_prompt(prompt, false, out);
 }

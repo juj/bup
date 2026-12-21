@@ -7,6 +7,7 @@
 //   build/      trailing '/': matches directories only
 //   *  ?  [a-z] wildcards within one path component; ** spans components
 //   !pattern    negates (re-includes an ignored path, or un-includes)
+// On Windows matching ignores case, and patterns still use '/'.
 //
 // Evaluation for a path:
 //   * Ignore lists are walked from the global list (~/.bup/config.json

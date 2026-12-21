@@ -5,12 +5,8 @@
 #include "common/util.h"
 #include "common/wire.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <openssl/ssl.h>
 
@@ -102,8 +98,9 @@ static bool hello(Conn* c, const SiloEntry& silo, std::string* silo_name, std::s
                (ok.protocol > BUP_PROTOCOL_VERSION ? "client" : "silo");
         return false;
     }
-    if (ok.os != OS_LINUX) {
-        *err = "a Linux client can only back up to a Linux silo";
+    if (ok.os != BUP_LOCAL_OS) {
+        *err = std::string("a ") + os_name(BUP_LOCAL_OS) + " client can only back up to a " + os_name(BUP_LOCAL_OS) +
+               " silo; this one runs on " + os_name(ok.os);
         return false;
     }
     *silo_name = ok.silo_name;
@@ -213,7 +210,7 @@ static void hasher_main(Hasher* h)
         HashDone d;
         d.dir = job.dir;
         d.msg.req_id = job.req_id;
-        d.msg.dir = dj.dir;
+        d.msg.dir = wire_path(dj.dir);
         for (size_t i : job.idx) {
             const LocalEntry& e = dj.entries[i];
             if (h->cancel && *h->cancel) {
@@ -287,7 +284,7 @@ static const LocalEntry& entry(Session* s, size_t dir, size_t idx) { return s->s
 
 static void report(Session* s, const char* what, const LocalEntry& e, const std::string& extra = "")
 {
-    s->out->line(s->prefix, "%-10s %s%s", what, e.local_path.c_str(), extra.c_str());
+    s->out->line(s->prefix, "%-10s %s%s", what, native_path(e.local_path).c_str(), extra.c_str());
 }
 
 static void queue_upload(Session* s, size_t dir, size_t idx)
@@ -349,7 +346,7 @@ static void handle_dir_result(Session* s, const DirResultMsg& r)
     if (r.archived) {
         s->st->archived += r.archived;
         s->out->line(s->prefix, "%-10s %u entr%s in %s (deleted locally, kept as versions on the silo)", "archived",
-                     r.archived, r.archived == 1 ? "y" : "ies", dj.dir.c_str());
+                     r.archived, r.archived == 1 ? "y" : "ies", native_path(dj.dir).c_str());
     }
     HashJob job{s->next_req++, dir, {}};
     for (size_t i = 0; i < r.actions.size(); i++) {
@@ -368,7 +365,7 @@ static void handle_dir_result(Session* s, const DirResultMsg& r)
             break;
         case ACT_UPDATED:
             s->st->updated++;
-            report(s, "symlink", e, " -> " + e.w.target);
+            report(s, "symlink", e, " -> " + native_path(e.w.target));
             break;
         case ACT_DIR: break;
         default:
@@ -433,13 +430,14 @@ static void start_upload(Session* s)
         auto [dir, idx] = s->upload_queue.front();
         s->upload_queue.pop_front();
         const LocalEntry& e = entry(s, dir, idx);
-        int fd = open(e.local_path.c_str(), O_RDONLY | O_CLOEXEC | (e.follow ? 0 : O_NOFOLLOW));
-        struct stat st;
-        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            if (fd >= 0) close(fd);
+        int fd = os_open_read(e.local_path, e.follow);
+        FileInfo fi;
+        if (fd < 0 || !os_fstat(fd, &fi) || fi.kind != FK_FILE) {
+            std::string why = errno_str();
+            if (fd >= 0) os_close(fd);
             upload_settled(s, e);
             s->st->failed++;
-            report(s, "FAILED", e, " (cannot read: " + errno_str() + ")");
+            report(s, "FAILED", e, " (cannot read: " + why + ")");
             continue;
         }
         CurrentUpload& u = s->cur;
@@ -449,13 +447,13 @@ static void start_upload(Session* s)
         u.idx = idx;
         u.fd = fd;
         u.sent = 0;
-        u.expected = (uint64_t)st.st_size;
-        u.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        u.expected = fi.size;
+        u.mtime_ns = fi.mtime_ns;
         u.hasher.finish();
         u.started = u.last_report = monotonic_seconds();
         UploadBeginMsg b;
         b.upload_id = u.id;
-        b.dir = s->scan->dirs[dir].dir;
+        b.dir = wire_path(s->scan->dirs[dir].dir);
         b.name = e.w.name;
         b.size = u.expected;
         b.mtime_ns = u.mtime_ns;
@@ -470,8 +468,7 @@ static void continue_upload(Session* s)
     static thread_local char buf[BUP_UPLOAD_CHUNK];
     CurrentUpload& u = s->cur;
     while (u.active && conn_pending_output(&s->conn) < MAX_OUTPUT_BACKLOG) {
-        ssize_t n = read(u.fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
+        int64_t n = os_read(u.fd, buf, sizeof buf);
         if (n > 0) {
             u.hasher.update(buf, (size_t)n);
             u.sent += (uint64_t)n;
@@ -480,7 +477,7 @@ static void continue_upload(Session* s)
             if (u.expected >= (16u << 20) && now - u.last_report >= 2.0) {
                 u.last_report = now;
                 const LocalEntry& e = entry(s, u.dir, u.idx);
-                s->out->line(s->prefix, "%-10s %s %3d%% of %s (%s/s)", "uploading", e.local_path.c_str(),
+                s->out->line(s->prefix, "%-10s %s %3d%% of %s (%s/s)", "uploading", native_path(e.local_path).c_str(),
                              (int)(100.0 * u.sent / u.expected), human_bytes(u.expected).c_str(),
                              human_bytes((uint64_t)(u.sent / (now - u.started + 1e-9))).c_str());
             }
@@ -492,11 +489,10 @@ static void continue_upload(Session* s)
         end.sha = u.hasher.finish();
         end.mtime_ns = u.mtime_ns;
         end.aborted = n < 0 ? 1 : 0;
-        struct stat st;
-        if (n == 0 && fstat(u.fd, &st) == 0 &&
-            (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec != u.mtime_ns)
+        FileInfo fi;
+        if (n == 0 && os_fstat(u.fd, &fi) && fi.mtime_ns != u.mtime_ns)
             report(s, "note", entry(s, u.dir, u.idx), " changed while uploading; the next backup will catch up");
-        close(u.fd);
+        os_close(u.fd);
         u.fd = -1;
         u.active = false;
         conn_queue(&s->conn, MSG_UPLOAD_END, encode(end));
@@ -522,7 +518,7 @@ static void run_loop(Session* s)
             const DirJob& dj = s->scan->dirs[s->next_dir];
             DirListMsg m;
             m.req_id = s->next_req++;
-            m.dir = dj.dir;
+            m.dir = wire_path(dj.dir);
             m.dir_mtime_ns = dj.mtime_ns;
             for (const LocalEntry& e : dj.entries) m.entries.push_back(e.w);
             conn_queue(&s->conn, MSG_DIR_LIST, encode(m));
@@ -598,7 +594,7 @@ static void run_loop(Session* s)
         }
     }
     if (s->cur.active) {
-        close(s->cur.fd);
+        os_close(s->cur.fd);
         s->cur.active = false;
     }
 }

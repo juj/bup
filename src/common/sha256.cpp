@@ -1,10 +1,6 @@
 #include "common/sha256.h"
 #include "common/util.h"
 
-#include <errno.h>
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <openssl/evp.h>
 
 std::string Sha256::hex() const { return hex_encode(b, 32); }
@@ -46,24 +42,18 @@ Sha256 sha256_bytes(const void* data, size_t len)
 
 bool sha256_file(const std::string& path, Sha256* out, uint64_t* size_out, bool follow_symlinks)
 {
-    int flags = O_RDONLY | O_CLOEXEC | (follow_symlinks ? 0 : O_NOFOLLOW);
-    int fd = open(path.c_str(), flags);
+    int fd = os_open_read(path, follow_symlinks);
     if (fd < 0) return false;
     Sha256Hasher h;
     static thread_local char buf[1 << 18];
     uint64_t total = 0;
-    for (;;) {
-        ssize_t n = read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) {
-            close(fd);
-            return false;
-        }
-        if (n == 0) break;
+    int64_t n;
+    while ((n = os_read(fd, buf, sizeof buf)) > 0) {
         h.update(buf, (size_t)n);
         total += (uint64_t)n;
     }
-    close(fd);
+    os_close(fd);
+    if (n < 0) return false;
     *out = h.finish();
     if (size_out) *size_out = total;
     return true;

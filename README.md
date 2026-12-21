@@ -5,17 +5,20 @@ one or more **silos** (machines running `bups`). Silos keep every version
 of every file as plain, read-only files that you can browse without bup.
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the full specification.
 
-This repository contains, for Linux:
+This repository contains, for Linux and Windows 10 or newer:
 
 | Program | Role |
 |---------|------|
 | `bups`  | silo server daemon plus administration commands |
 | `bup`   | command line client: choose what to back up, run backups, show status |
-| `bup_ui` | backup daemon with a tray icon and a settings window (GTK 3) |
+| `bup_ui` | backup daemon with a tray icon and a settings window (GTK 3 / Win32) |
+| `bup_overlay.dll` | Windows only: shows the backup state on file icons in Explorer |
 
-Windows and macOS support are not implemented yet.
+macOS support is not implemented yet.
 
 ## Building
+
+### Linux
 
 Requirements on Ubuntu 24.04:
 
@@ -29,6 +32,22 @@ cmake -S . -B build -G Ninja
 ninja -C build                 # -> build/bup, build/bups, build/bup_ui
 cd build && ctest --output-on-failure
 ```
+
+### Windows
+
+Requirements: Visual Studio 2019 or newer with the C++ workload, Git, and
+Python 3 for the tests. In any command prompt:
+
+```bat
+tools\build_windows.cmd
+cd build && ctest -j4 --output-on-failure
+```
+
+The first run downloads [vcpkg](https://github.com/microsoft/vcpkg) into
+`build-vcpkg\` and builds OpenSSL and nlohmann-json with it (some minutes; set
+`VCPKG_ROOT` to use an existing vcpkg). Everything is linked statically: the
+programs in `build\` run on their own, without DLLs. The tests create
+symlinks, which needs Developer Mode.
 
 ## Quick start
 
@@ -54,7 +73,7 @@ bup backup --all                        # back up every tree registered with 'bu
 bup status                              # last backup per silo, files changed since
 ```
 
-To run the silo as a service, create `/etc/systemd/system/bups.service`:
+To run the silo as a service on Linux, create `/etc/systemd/system/bups.service`:
 
 ```ini
 [Unit]
@@ -69,6 +88,23 @@ Restart=on-failure
 [Install]
 WantedBy=multi-user.target
 ```
+
+### On Windows
+
+The commands are the same. Differences to know about:
+
+* Quote patterns with double quotes: `bup include "*"`. In `cmd`, single
+  quotes are ordinary characters.
+* `~/.bup` is `%USERPROFILE%\.bup`.
+* **Clients only connect to silos of the same OS**, because file names,
+  timestamps and links do not carry over faithfully. A Windows client needs a
+  silo that runs on Windows.
+* The first `bups serve` makes Windows Firewall ask whether to accept
+  connections; allow private networks. To run the silo at startup, create a
+  task in Task Scheduler that runs `bups.exe serve` "whether user is logged on
+  or not", as the user who ran `bups init`.
+* Files that another program has open for exclusive access cannot be read.
+  They are reported as failed, and the next backup tries them again.
 
 `bup backup` lists only the files it uploads, deduplicates or archives; add
 `--verbose` to also list unchanged files. With `--verbose`, either program also
@@ -97,8 +133,9 @@ start it at login. `--uninstall` removes both.
   *Schedule* sets automatic backups, the interval, idle detection and
   starting at login. Closing the window keeps bup running in the tray.
 * **Schedule:** the default is a backup every 24 hours. A due backup waits
-  until the session has been idle for 30 minutes, measured with GNOME
-  Mutter's IdleMonitor, falling back to `org.freedesktop.ScreenSaver`. If
+  until the session has been idle for 30 minutes. On Linux this is measured
+  with GNOME Mutter's IdleMonitor, falling back to
+  `org.freedesktop.ScreenSaver`; on Windows with `GetLastInputInfo`. If
   the user never steps away, the backup runs anyway once it is a full
   interval late. After a failure, bup retries after `retry_minutes` (60).
   The settings live under `"schedule"` in `~/.bup/config.json`.
@@ -108,7 +145,7 @@ start it at login. `--uninstall` removes both.
 * **Single instance:** starting `bup_ui` again opens the running instance's
   window. `--verbose` writes `~/.bup/debug_bup_ui.log`.
 
-**Desktop integration:** the icon uses the StatusNotifierItem D-Bus
+**Desktop integration on Linux:** the icon uses the StatusNotifierItem D-Bus
 protocol, and its menu uses `com.canonical.dbusmenu`. Both are implemented
 directly with GDBus, without libayatana. Ubuntu's
 GNOME shows such icons through its preinstalled AppIndicator extension, and
@@ -118,6 +155,39 @@ opens the window, and GNOME does not show tooltips. On KDE, a left click opens
 the window and a right click opens the menu. If no tray host is present,
 `bup_ui` still runs backups on schedule, and running `bup_ui` again
 opens the window.
+
+**Desktop integration on Windows:** a left click on the icon opens the window,
+a right click the menu. Windows hides new icons behind the `^` arrow at first;
+drag the icon onto the taskbar to keep it visible. `--install` creates
+shortcuts in the Start menu and its Startup folder.
+
+## Icon overlays in Explorer (Windows)
+
+Inside backup trees, Explorer marks files and folders with a dot in the lower
+left corner of the icon:
+
+* **green:** the current version is on every enabled silo,
+* **orange:** new or changed since the last successful backup. A folder is
+  orange if anything below it is.
+
+Ignored files and everything outside backup trees stay unmarked. Deleting a
+file changes nothing until the next backup, like in `bup status`.
+
+Install them with *Show in Explorer…* on the *Backup trees* tab or with
+`bup_ui --install-overlays`, then sign out and in, or restart "Windows
+Explorer" in the Task Manager. Windows accepts such extensions from
+administrators only, so it asks for approval. The DLL is copied to
+`C:\Program Files\bup`; install again after building a new version.
+`bup_ui --uninstall-overlays` removes it.
+
+**When no dots appear:** Windows loads only the first dozen or so overlay
+handlers, in alphabetical order, and an icon can show just one overlay.
+OneDrive, TortoiseGit and others therefore start their names with spaces. bup
+takes the first two places with three spaces, which can push out the last
+handlers of the others. Look under
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\ShellIconOverlayIdentifiers`.
+On files that several programs mark, the others win: bup asks for a low
+priority.
 
 ## Choosing what to back up
 
@@ -132,7 +202,8 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   config. A trailing `/` matches directories only. `**` spans
   directories. `!pattern` negates.
 * A file is backed up when an include pattern selects it, or one of its
-  parent directories, and it is not ignored.
+  parent directories, and it is not ignored. On Windows, upper and lower case
+  are the same.
 * Ignore lists are evaluated from `global_ignore` in `~/.bup/config.json`,
   then from the outermost tree to the innermost; the last match wins. A
   nested config can therefore override a global ignore with `!*.pdb`.
@@ -140,8 +211,10 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   and sparse files are not.
 * Symlinks that point inside the tree are stored as symlinks; absolute
   targets are rewritten as relative ones. Symlinks to files outside the
-  tree are deep-copied. Directory symlinks and mount points are not
-  followed.
+  tree are deep-copied. Directory symlinks and mount points (on Windows also
+  junctions) are not followed.
+* On Windows, files that exist only in the cloud (OneDrive "online-only") are
+  skipped, since reading them would download them.
 
 ## What a silo looks like
 
@@ -164,6 +237,10 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   file is placed as a reflink (btrfs/xfs), a hardlink, or a full copy as a
   last resort. On btrfs, the silo also turns on transparent compression for
   its root.
+* On Windows, `C:\Users\john\foo.txt` is stored as
+  `JOHN\C\Users\john\foo.txt`, and names that Windows cannot store get `_`
+  in place of the offending characters. The silo uses NTFS hardlinks and
+  compression.
 * `.bups/index.journal` records the current tree: path, size,
   timestamps, and SHA-256. It is append-only and compacted at startup.
 
@@ -194,7 +271,8 @@ serves each client from its own thread, sharing one locked in-memory index.
   modification time. A deleted directory is named by the time its deletion
   was detected.
 * **Creation time:** Linux cannot set a file's creation time, so the silo
-  records it in its index rather than on disk. Modification times are set
+  records it in its index rather than on disk; on Windows it is set on the
+  stored file as well. Modification times are set
   on disk, including directory mtimes, which are applied when a session ends.
 * **Shared hardlinks:** hardlinked duplicates share one inode, so they show
   the timestamp of the first copy on disk. The index keeps each file's own
@@ -226,7 +304,13 @@ serves each client from its own thread, sharing one locked in-memory index.
   checks *Backup now* (files arrive on a real silo), scheduled and repeated
   backups, failure display and retry back-off, Quit, Activate, single
   instance hand-over, outside config changes, and `--install`.
+* `test/ui_test_win.py` does the same on Windows. It runs `bup_ui` on a
+  separate, invisible desktop with a fake taskbar, and also drives the
+  settings window: silos, rules, schedule, message boxes and screenshots.
+* `test/overlay_test.py` checks the overlay DLL against real backups, through
+  its COM interface and by asking the Windows shell which overlay it would
+  draw. It needs no administrator rights.
 * The scheduling rules are unit tested in `unit_tests.cpp`.
 
-Run it directly with
+Run the integration tests directly with
 `python3 test/integration_test.py --bup build/bup --silo build/bups`.

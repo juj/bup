@@ -1,14 +1,11 @@
 #include "client/backup_run.h"
 #include "client/rules.h"
 #include "client/scan.h"
+#include "client/status.h"
 #include "common/log.h"
 #include "common/util.h"
 
-#include <errno.h>
-#include <fcntl.h>
 #include <stdio.h>
-#include <sys/file.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <thread>
@@ -19,7 +16,7 @@ std::vector<std::string> registered_trees(const GlobalConfig& g)
 {
     std::vector<std::string> roots, out;
     for (const std::string& r : g.roots)
-        if (has_bup_dir(r)) roots.push_back(normalize_path(r));
+        if (has_bup_dir(r)) roots.push_back(user_path(r));
     std::sort(roots.begin(), roots.end());
     roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
     for (const std::string& r : roots) {
@@ -41,7 +38,7 @@ std::string tree_root_for(const std::string& dir)
             if (load_dir_config(cur, &dc, &err) && !dc.include.empty()) return cur;
             if (best.empty()) best = cur;
         }
-        if (cur == "/") break;
+        if (is_root_path(cur)) break;
         cur = path_dirname(cur);
     }
     return best;
@@ -50,7 +47,7 @@ std::string tree_root_for(const std::string& dir)
 static void append_log(const std::string& root, const json& rec)
 {
     std::string path = path_join(path_join(root, ".bup"), "bup.log");
-    FILE* f = fopen(path.c_str(), "a");
+    FILE* f = os_fopen(path, "a");
     if (!f) {
         LOGW("cannot append to %s: %s", path.c_str(), errno_str().c_str());
         return;
@@ -75,12 +72,12 @@ std::vector<json> read_logs_for(const std::string& dir)
                 try {
                     json rec = json::parse(line);
                     // Only backups that covered `dir`.
-                    if (rec.is_object() && path_is_within(dir, rec.value("path", std::string("\x01")))) out.push_back(rec);
+                    if (rec.is_object() && rec.contains("path") && path_is_within(dir, normalize_path(rec.value("path", std::string())))) out.push_back(rec);
                 } catch (...) {
                 }
             }
         }
-        if (cur == "/") break;
+        if (is_root_path(cur)) break;
         cur = path_dirname(cur);
     }
     std::sort(out.begin(), out.end(),
@@ -92,7 +89,7 @@ bool chain_for(const GlobalConfig& g, const std::string& dir, RuleChain* chain, 
 {
     if (!rules_build_chain(dir, g.global_ignore, chain, err)) return false;
     if (!chain->has_includes()) {
-        *err = dir + " is not inside a backup tree.\n"
+        *err = native_path(dir) + " is not inside a backup tree.\n"
                      "     Run 'bup include \"*\"' in the directory you want to back up.";
         return false;
     }
@@ -105,21 +102,16 @@ static int acquire_backup_lock(const BackupRunOptions& opt, Printer* out, bool* 
     *busy = false;
     make_dirs(bup_home_dir(), 0700);
     std::string path = bup_home_dir() + "/backup.lock";
-    int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) return -1;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return fd;
-    if (!opt.wait_for_lock) {
-        *busy = true;
-        close(fd);
-        return -1;
-    }
+    int fd = os_lock_file(path, busy);
+    if (fd >= 0 || !*busy || !opt.wait_for_lock) return fd;
     out->line("", "Another backup is in progress; waiting for it to finish...");
-    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+    while (fd < 0 && *busy) {
         if (opt.cancel && *opt.cancel) {
-            close(fd);
+            *busy = false;
             return -1;
         }
-        usleep(200000);
+        os_sleep_ms(200);
+        fd = os_lock_file(path, busy);
     }
     return fd;
 }
@@ -179,7 +171,7 @@ void run_backups(const GlobalConfig& g, const std::vector<std::string>& targets,
             res->trees.push_back(tr);
             continue;
         }
-        out->line("", "Scanning %s ...", target.c_str());
+        out->line("", "Scanning %s ...", native_path(target).c_str());
         if (!scan_tree(target, chain, &scan, &err, opt.cancel)) {
             tr.error = err;
             out->error("bup: %s", err.c_str());
@@ -191,6 +183,7 @@ void run_backups(const GlobalConfig& g, const std::vector<std::string>& targets,
         out->line("", "%llu files (%s) in %zu directories, backing up to %zu silo(s)", (unsigned long long)scan.files,
                   human_bytes(scan.bytes).c_str(), scan.dirs.size(), silos.size());
 
+        int64_t covered_before = backup_covered_since_ns(g, target);
         HashCache cache;
         tr.silos.resize(silos.size());
         std::vector<std::thread> threads;
@@ -218,16 +211,17 @@ void run_backups(const GlobalConfig& g, const std::vector<std::string>& targets,
             }
             if (!root.empty()) {
                 json rec = {{"started", st.started},     {"started_ns", st.started_ns}, {"finished", st.finished},
-                            {"silo", silos[i].name},     {"path", target},              {"ok", st.ok},
+                            {"silo", silos[i].name},     {"path", native_path(target)},              {"ok", st.ok},
                             {"error", st.error},         {"files", st.files},           {"uploaded", st.uploaded},
                             {"linked", st.linked},       {"unchanged", st.unchanged},   {"updated", st.updated},
                             {"failed", st.failed},       {"archived", st.archived},     {"bytes", st.bytes_uploaded}};
                 append_log(root, rec);
             }
         }
+        notify_backup_state_changed(scan, covered_before);
         res->trees.push_back(tr);
     }
-    close(lock_fd);
+    os_close(lock_fd);
 }
 
 std::vector<SiloStatus> silo_statuses(const GlobalConfig& g, const std::vector<std::string>& trees)

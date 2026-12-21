@@ -16,7 +16,7 @@
 #include <thread>
 #include <vector>
 
-typedef struct _GtkApplication GtkApplication;
+typedef struct _GtkApplication GtkApplication;  // Linux only
 struct Panel;
 
 enum PanelTab { TAB_STATUS = 0, TAB_SILOS = 1, TAB_TREES = 2, TAB_SCHEDULE = 3 };
@@ -79,7 +79,9 @@ std::string format_minutes(int64_t unix_seconds);  // "2026-12-21 12:00"
 // "2 directory trees selected for backup"
 std::string trees_line(size_t n);
 
-// Login autostart (~/.config/autostart) and app launcher (~/.local/share/applications).
+// Login autostart and app launcher. Linux: ~/.config/autostart and
+// ~/.local/share/applications. Windows: the Startup and Programs folders of
+// the Start menu.
 bool autostart_enabled();
 bool set_autostart(bool on, std::string* err);
 bool set_launcher(bool on, std::string* err);

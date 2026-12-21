@@ -11,10 +11,11 @@
 //   <root>/.bups/lock                                    held while a bups uses this root
 //
 // Backed-up files are plain files, readable without bup. Every stored file is
-// made read-only (0444) and is never modified afterwards: a new version is a
+// made read-only (0444; the read-only attribute on Windows) and is never modified afterwards: a new version is a
 // new file, and the previous one is renamed to a versioned name. Identical
 // content is stored once: copies are reflinks (btrfs/xfs), hardlinks to the
-// object store, or as a last resort full copies.
+// object store, or as a last resort full copies. NTFS allows 1023 links per
+// file, so there every further copy of the same content is a full copy.
 //
 // In memory the store keeps the current tree (directory -> entries with
 // size, timestamps and SHA-256) and the set of known contents (SHA-256 ->
@@ -30,18 +31,32 @@
 // work concurrently and always see a consistent tree.
 #pragma once
 
+#include "common/os.h"
 #include "common/sha256.h"
 #include "common/wire.h"
 
 #include <stdint.h>
 #include <stdio.h>
 
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+// File names and root-relative paths compare the way the silo's file system
+// compares them: on Windows "Foo.txt" and "foo.txt" are one entry.
+struct NameLess {
+    bool operator()(const std::string& a, const std::string& b) const { return os_name_compare(a, b) < 0; }
+};
+struct PathHash {
+    size_t operator()(const std::string& s) const { return std::hash<std::string>()(os_fold_case(s)); }
+};
+struct PathEq {
+    bool operator()(const std::string& a, const std::string& b) const { return os_name_compare(a, b) == 0; }
+};
 
 struct NodeMeta {
     uint8_t type = ENT_FILE;
@@ -66,13 +81,13 @@ struct SiloStore {
     std::string journal_path;
 
     std::mutex mu;
-    std::unordered_map<std::string, std::map<std::string, NodeMeta>> dirs;
+    std::unordered_map<std::string, std::map<std::string, NodeMeta, NameLess>, PathHash, PathEq> dirs;
     std::unordered_map<Sha256, uint64_t, Sha256Hash> objects;
     std::unordered_map<uint64_t, uint32_t> size_counts;
     FILE* journal = nullptr;
     int lock_fd = -1;
     uint64_t tmp_counter = 0;
-    bool compression = false;
+    const char* compression = nullptr;  // file system name when transparent compression is on
     StoreStats stats;
 };
 
@@ -82,7 +97,8 @@ void store_sync(SiloStore* s);
 
 // Maps an account + absolute client directory to a root-relative silo
 // directory ("JOHN" + "/home/john/x" -> "JOHN/home/john/x"). Returns false
-// for invalid paths (relative, "..", etc).
+// for invalid paths (relative, "..", etc). Windows clients send
+// "/C/Users/john/x" for C:\Users\john\x.
 bool store_map_dir(const std::string& account, const std::string& client_dir, std::string* rel);
 
 void store_dir_list(SiloStore* s, const std::string& reldir, const DirListMsg& m, DirResultMsg* out);

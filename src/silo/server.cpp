@@ -7,11 +7,8 @@
 #include "silo/silo_config.h"
 #include "silo/store.h"
 
-#include <errno.h>
-#include <poll.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <unistd.h>
 
 #include <openssl/ssl.h>
 
@@ -22,7 +19,7 @@
 
 static std::mutex g_out_mutex;
 
-static void say(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void say(const char* fmt, ...) BUP_PRINTF(1, 2);
 static void say(const char* fmt, ...)
 {
     char buf[2048];
@@ -69,23 +66,11 @@ static void send_error(Conn* c, uint32_t code, const std::string& msg)
 
 static void upload_discard(Upload* u)
 {
-    if (u->fd >= 0) close(u->fd);
-    if (!u->tmp_path.empty()) unlink(u->tmp_path.c_str());
+    if (u->fd >= 0) os_close(u->fd);
+    if (!u->tmp_path.empty()) os_unlink(u->tmp_path);
     u->fd = -1;
     u->tmp_path.clear();
     u->active = false;
-}
-
-static bool write_all(int fd, const char* p, size_t n)
-{
-    while (n > 0) {
-        ssize_t w = write(fd, p, n);
-        if (w < 0 && errno == EINTR) continue;
-        if (w <= 0) return false;
-        p += w;
-        n -= (size_t)w;
-    }
-    return true;
 }
 
 // Waits for the next frame; gives up after idle_ms without any traffic or
@@ -132,8 +117,9 @@ static std::string handshake_hello(ServerShared* sh, Conn* c)
         say("%s: rejected client with protocol version %u", c->peer.c_str(), h.protocol);
         return "";
     }
-    if (h.os != OS_LINUX) {
-        send_error(c, ERR_OS, "this silo runs on Linux and accepts only Linux clients");
+    if (h.os != BUP_LOCAL_OS) {
+        std::string os = os_name(BUP_LOCAL_OS);
+        send_error(c, ERR_OS, "this silo runs on " + os + " and accepts only " + os + " clients");
         return "";
     }
     // Re-read the account list on every login so 'bups adduser' takes
@@ -144,7 +130,7 @@ static std::string handshake_hello(ServerShared* sh, Conn* c)
               silo_check_password(cfg, h.username, h.password);
     if (!ok) {
         say("%s: login failed for account '%s'", c->peer.c_str(), h.username.c_str());
-        sleep(1);  // slow down password guessing
+        os_sleep_ms(1000);  // slow down password guessing
         send_error(c, ERR_AUTH, "login failed: unknown account or wrong password");
         return "";
     }
@@ -247,7 +233,7 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
             }
             up.hasher.update(f.payload.data() + off, len);
             up.received += len;
-            if (!up.write_failed && !write_all(up.fd, f.payload.data() + off, len)) {
+            if (!up.write_failed && !os_write_all(up.fd, f.payload.data() + off, len)) {
                 up.write_failed = true;
                 LOGE("write to %s failed: %s", up.tmp_path.c_str(), errno_str().c_str());
             }
@@ -270,8 +256,8 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
                 r.message = "checksum mismatch";
             } else {
                 if (up.fd >= 0) {
-                    fsync(up.fd);
-                    close(up.fd);
+                    os_fsync(up.fd);
+                    os_close(up.fd);
                     up.fd = -1;
                 }
                 std::string err;
@@ -331,8 +317,8 @@ int run_server(const ServerOptions& opt, std::atomic<bool>* stop)
         fprintf(stderr, "bups: %s\n", err.c_str());
         return 1;
     }
-    if (access(cfg.cert.c_str(), R_OK) != 0 || access(cfg.key.c_str(), R_OK) != 0) {
-        say("generating TLS certificate %s", cfg.cert.c_str());
+    if (!os_exists(cfg.cert) || !os_exists(cfg.key)) {
+        say("generating TLS certificate %s", native_path(cfg.cert).c_str());
         make_dirs(path_dirname(cfg.cert), 0700);
         if (!generate_self_signed_cert(cfg.cert, cfg.key, cfg.name, &err)) {
             fprintf(stderr, "bups: %s\n", err.c_str());
@@ -362,10 +348,10 @@ int run_server(const ServerOptions& opt, std::atomic<bool>* stop)
     }
     port = socket_local_port(lfd);
     if (!opt.port_file.empty()) write_file_atomic(opt.port_file, std::to_string(port) + "\n");
-    say("silo '%s' serving %s on port %u (protocol v%u)", cfg.name.c_str(), cfg.root.c_str(), port,
+    say("silo '%s' serving %s on port %u (protocol v%u)", cfg.name.c_str(), native_path(cfg.root).c_str(), port,
         BUP_PROTOCOL_VERSION);
     say("certificate fingerprint %s", cert_file_fingerprint(cfg.cert).c_str());
-    if (store->compression) say("btrfs transparent compression enabled on %s", cfg.root.c_str());
+    if (store->compression) say("%s transparent compression enabled on %s", store->compression, native_path(cfg.root).c_str());
 
     ServerShared sh;
     sh.store = store;
@@ -376,23 +362,21 @@ int run_server(const ServerOptions& opt, std::atomic<bool>* stop)
     sh.stop = stop;
 
     while (!*stop) {
-        struct pollfd p = {lfd, POLLIN, 0};
-        int r = poll(&p, 1, 500);
-        if (r <= 0) continue;
+        if (!socket_wait_readable(lfd, 500)) continue;
         std::string peer;
         int fd = tcp_accept(lfd, &peer);
         if (fd < 0) continue;
         if (sh.active >= opt.max_sessions) {
             LOGW("%s: too many sessions, refusing", peer.c_str());
-            close(fd);
+            socket_close(fd);
             continue;
         }
         sh.active++;
         std::thread(run_session, &sh, fd, peer).detach();
     }
-    close(lfd);
+    socket_close(lfd);
     say("shutting down, waiting for %d session(s)", sh.active.load());
-    for (int i = 0; i < 300 && sh.active > 0; i++) usleep(100000);
+    for (int i = 0; i < 300 && sh.active > 0; i++) os_sleep_ms(100);
     if (sh.active > 0) {
         // Sessions still blocked on I/O; leave them (the process exits).
         say("%d session(s) did not finish in time", sh.active.load());

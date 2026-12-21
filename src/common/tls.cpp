@@ -1,9 +1,6 @@
 #include "common/tls.h"
 #include "common/util.h"
 
-#include <stdio.h>
-#include <sys/stat.h>
-
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -23,6 +20,13 @@ std::string openssl_error_string()
         out += buf;
     }
     return out.empty() ? "unknown TLS error" : out;
+}
+
+static std::string bio_text(BIO* b)
+{
+    char* p = nullptr;
+    long n = BIO_get_mem_data(b, &p);
+    return n > 0 ? std::string(p, (size_t)n) : std::string();
 }
 
 bool generate_self_signed_cert(const std::string& cert_path, const std::string& key_path,
@@ -51,21 +55,17 @@ bool generate_self_signed_cert(const std::string& cert_path, const std::string& 
     if (!ok) *err = "certificate signing failed: " + openssl_error_string();
 
     if (ok) {
-        FILE* kf = fopen(key_path.c_str(), "w");
-        if (kf) {
-            fchmod(fileno(kf), 0600);
-            ok = PEM_write_PrivateKey(kf, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1;
-            fclose(kf);
-        } else {
-            ok = false;
-        }
-        if (!ok) *err = "cannot write " + key_path;
+        BIO* b = BIO_new(BIO_s_mem());
+        ok = PEM_write_bio_PrivateKey(b, pkey, nullptr, nullptr, 0, nullptr, nullptr) == 1 &&
+             write_file_atomic(key_path, bio_text(b), 0600);
+        BIO_free(b);
+        if (!ok) *err = "cannot write " + native_path(key_path);
     }
     if (ok) {
-        FILE* cf = fopen(cert_path.c_str(), "w");
-        ok = cf && PEM_write_X509(cf, x) == 1;
-        if (cf) fclose(cf);
-        if (!ok) *err = "cannot write " + cert_path;
+        BIO* b = BIO_new(BIO_s_mem());
+        ok = PEM_write_bio_X509(b, x) == 1 && write_file_atomic(cert_path, bio_text(b), 0644);
+        BIO_free(b);
+        if (!ok) *err = "cannot write " + native_path(cert_path);
     }
     X509_free(x);
     EVP_PKEY_free(pkey);
@@ -122,10 +122,11 @@ std::string cert_fingerprint(X509* cert)
 
 std::string cert_file_fingerprint(const std::string& cert_path)
 {
-    FILE* f = fopen(cert_path.c_str(), "r");
-    if (!f) return "";
-    X509* x = PEM_read_X509(f, nullptr, nullptr, nullptr);
-    fclose(f);
+    std::string pem;
+    if (!read_whole_file(cert_path, &pem)) return "";
+    BIO* b = BIO_new_mem_buf(pem.data(), (int)pem.size());
+    X509* x = PEM_read_bio_X509(b, nullptr, nullptr, nullptr);
+    BIO_free(b);
     std::string fp = cert_fingerprint(x);
     X509_free(x);
     return fp;

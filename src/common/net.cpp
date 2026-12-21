@@ -4,6 +4,11 @@
 #include "common/util.h"
 #include "common/wire.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include "common/os_win.h"
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -11,12 +16,75 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
+
+#include <string.h>
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+
+// ---- platform differences ---------------------------------------------------------
+//
+// Windows socket handles fit into an int (OpenSSL relies on this too).
+
+#ifdef _WIN32
+static void net_init()
+{
+    static const int rc = [] {
+        WSADATA d;
+        return WSAStartup(MAKEWORD(2, 2), &d);
+    }();
+    (void)rc;
+}
+static int net_errno() { return WSAGetLastError(); }
+static std::string net_strerror(int e) { return os_win_error_str((unsigned long)e); }
+static std::string gai_error(int rc) { return net_strerror(rc); }
+static int net_poll(struct pollfd* p, int timeout_ms) { return WSAPoll(p, 1, timeout_ms); }
+
+static void set_nonblocking(int fd)
+{
+    u_long one = 1;
+    ioctlsocket((SOCKET)fd, FIONBIO, &one);
+}
+
+static int new_socket(struct addrinfo* ai)
+{
+    SOCKET s = WSASocketW(ai->ai_family, ai->ai_socktype, ai->ai_protocol, nullptr, 0,
+                          WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    return s == INVALID_SOCKET ? -1 : (int)s;
+}
+
+static bool connect_pending() { return WSAGetLastError() == WSAEWOULDBLOCK; }
+
+// WSAPoll does not report failed connects before Windows 10 2004; select does.
+static int wait_connect(int fd, int timeout_ms)
+{
+    fd_set w, e;
+    FD_ZERO(&w);
+    FD_ZERO(&e);
+    FD_SET((SOCKET)fd, &w);
+    FD_SET((SOCKET)fd, &e);
+    struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
+    int r = select(0, nullptr, &w, &e, &tv);
+    return r > 0 ? 1 : r;
+}
+
+void socket_close(int fd) { closesocket((SOCKET)fd); }
+#else
+static void net_init() {}
+static int net_errno() { return errno; }
+static std::string net_strerror(int e) { return strerror(e); }
+static std::string gai_error(int rc) { return gai_strerror(rc); }
+
+static int net_poll(struct pollfd* p, int timeout_ms)
+{
+    int r;
+    do r = poll(p, 1, timeout_ms);
+    while (r < 0 && errno == EINTR);
+    return r;
+}
 
 static void set_nonblocking(int fd)
 {
@@ -24,12 +92,43 @@ static void set_nonblocking(int fd)
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+static int new_socket(struct addrinfo* ai)
+{
+    return socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+}
+
+static bool connect_pending() { return errno == EINPROGRESS; }
+
+static int wait_connect(int fd, int timeout_ms)
+{
+    struct pollfd p = {fd, POLLOUT, 0};
+    return net_poll(&p, timeout_ms);
+}
+
+void socket_close(int fd) { close(fd); }
+#endif
+
+static struct pollfd poll_entry(int fd, short events)
+{
+    struct pollfd p;
+    memset(&p, 0, sizeof p);
+    p.fd = fd;
+    p.events = events;
+    return p;
+}
+
+static bool set_option(int fd, int level, int name, int value)
+{
+    return setsockopt(fd, level, name, (const char*)&value, sizeof value) == 0;
+}
+
 static void tune_socket(int fd)
 {
-    int one = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    set_option(fd, IPPROTO_TCP, TCP_NODELAY, 1);
+    set_option(fd, SOL_SOCKET, SO_KEEPALIVE, 1);
 }
+
+// ---- sockets ------------------------------------------------------------------------
 
 static std::string addr_to_string(const struct sockaddr* sa)
 {
@@ -42,6 +141,7 @@ static std::string addr_to_string(const struct sockaddr* sa)
 
 int tcp_listen(const std::string& bind_addr, uint16_t port, std::string* err)
 {
+    net_init();
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
@@ -52,7 +152,7 @@ int tcp_listen(const std::string& bind_addr, uint16_t port, std::string* err)
     const char* node = bind_addr.empty() ? nullptr : bind_addr.c_str();
     int rc = getaddrinfo(node, portstr.c_str(), &hints, &res);
     if (rc != 0) {
-        *err = gai_strerror(rc);
+        *err = gai_error(rc);
         return -1;
     }
     // Prefer IPv6 (dual-stack) when binding to all interfaces.
@@ -64,14 +164,17 @@ int tcp_listen(const std::string& bind_addr, uint16_t port, std::string* err)
     int fd = -1;
     for (struct addrinfo* ai : order) {
         if (!ai) continue;
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
+        fd = new_socket(ai);
         if (fd < 0) continue;
-        int one = 1, zero = 0;
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-        if (ai->ai_family == AF_INET6) setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
-        if (bind(fd, ai->ai_addr, ai->ai_addrlen) == 0 && listen(fd, 64) == 0) break;
-        *err = errno_str();
-        close(fd);
+#ifndef _WIN32
+        // Allows a quick restart. On Windows that works by default, and this
+        // option would let other programs take over the port.
+        set_option(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+#endif
+        if (ai->ai_family == AF_INET6) set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
+        if (bind(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0 && listen(fd, 64) == 0) break;
+        *err = net_strerror(net_errno());
+        socket_close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
@@ -83,8 +186,15 @@ int tcp_accept(int listen_fd, std::string* peer)
 {
     struct sockaddr_storage ss;
     socklen_t len = sizeof ss;
+#ifdef _WIN32
+    int fd = (int)accept((SOCKET)listen_fd, (struct sockaddr*)&ss, &len);
+    if (fd < 0) return -1;
+    SetHandleInformation((HANDLE)(intptr_t)fd, HANDLE_FLAG_INHERIT, 0);
+    set_nonblocking(fd);
+#else
     int fd = accept4(listen_fd, (struct sockaddr*)&ss, &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) return -1;
+#endif
     tune_socket(fd);
     if (peer) *peer = addr_to_string((struct sockaddr*)&ss);
     return fd;
@@ -101,6 +211,7 @@ uint16_t socket_local_port(int fd)
 
 int tcp_connect(const std::string& host, uint16_t port, int timeout_ms, std::string* err)
 {
+    net_init();
     struct addrinfo hints;
     memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_UNSPEC;
@@ -109,27 +220,26 @@ int tcp_connect(const std::string& host, uint16_t port, int timeout_ms, std::str
     std::string portstr = std::to_string(port);
     int rc = getaddrinfo(host.c_str(), portstr.c_str(), &hints, &res);
     if (rc != 0) {
-        *err = std::string("cannot resolve ") + host + ": " + gai_strerror(rc);
+        *err = std::string("cannot resolve ") + host + ": " + gai_error(rc);
         return -1;
     }
     int fd = -1;
     for (struct addrinfo* ai = res; ai; ai = ai->ai_next) {
-        fd = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
+        fd = new_socket(ai);
         if (fd < 0) continue;
-        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-        if (errno == EINPROGRESS) {
-            struct pollfd p = {fd, POLLOUT, 0};
-            int pr;
-            do pr = poll(&p, 1, timeout_ms);
-            while (pr < 0 && errno == EINTR);
+        set_nonblocking(fd);
+        if (connect(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0) break;
+        if (connect_pending()) {
+            int pr = wait_connect(fd, timeout_ms);
+            int e = net_errno();
             int soerr = 0;
             socklen_t sl = sizeof soerr;
-            if (pr == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) == 0 && soerr == 0) break;
-            *err = pr == 0 ? "connection timed out" : strerror(soerr ? soerr : errno);
+            if (pr == 1 && getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&soerr, &sl) == 0 && soerr == 0) break;
+            *err = pr == 0 ? "connection timed out" : net_strerror(soerr ? soerr : e);
         } else {
-            *err = errno_str();
+            *err = net_strerror(net_errno());
         }
-        close(fd);
+        socket_close(fd);
         fd = -1;
     }
     freeaddrinfo(res);
@@ -140,12 +250,11 @@ int tcp_connect(const std::string& host, uint16_t port, int timeout_ms, std::str
 
 static bool wait_fd(int fd, short events, int timeout_ms)
 {
-    struct pollfd p = {fd, events, 0};
-    int r;
-    do r = poll(&p, 1, timeout_ms);
-    while (r < 0 && errno == EINTR);
-    return r > 0;
+    struct pollfd p = poll_entry(fd, events);
+    return net_poll(&p, timeout_ms) > 0;
 }
+
+bool socket_wait_readable(int fd, int timeout_ms) { return wait_fd(fd, POLLIN, timeout_ms); }
 
 bool conn_start(Conn* c, int fd, SSL_CTX* ctx, bool is_server, int timeout_ms)
 {
@@ -183,7 +292,7 @@ void conn_close(Conn* c)
         if (!c->eof && c->err.empty()) SSL_shutdown(c->ssl);
         SSL_free(c->ssl);
     }
-    if (c->fd >= 0) close(c->fd);
+    if (c->fd >= 0) socket_close(c->fd);
     c->ssl = nullptr;
     c->fd = -1;
 }
@@ -233,7 +342,7 @@ static int try_write(Conn* c)
             c->write_wants_read = true;
             break;
         }
-        c->err = e == SSL_ERROR_SYSCALL ? "connection lost (" + errno_str() + ")" : "TLS write: " + openssl_error_string();
+        c->err = e == SSL_ERROR_SYSCALL ? "connection lost (" + net_strerror(net_errno()) + ")" : "TLS write: " + openssl_error_string();
         return -1;
     }
     if (c->outpos == c->outbuf.size()) {
@@ -294,13 +403,11 @@ bool conn_pump(Conn* c, int timeout_ms)
         if (c->read_wants_write) ev |= POLLOUT;
         // Data may already be buffered inside OpenSSL.
         if (SSL_pending(c->ssl) > 0) continue;
-        struct pollfd p = {c->fd, ev, 0};
-        int pr;
-        do pr = poll(&p, 1, timeout_ms);
-        while (pr < 0 && errno == EINTR);
+        struct pollfd p = poll_entry(c->fd, ev);
+        int pr = net_poll(&p, timeout_ms);
         if (pr == 0) return true;  // timeout, no error
         if (pr < 0) {
-            c->err = errno_str();
+            c->err = net_strerror(net_errno());
             return false;
         }
     }

@@ -29,6 +29,14 @@ static const uint32_t BUP_MAX_FRAME = 64u << 20;
 static const uint32_t BUP_UPLOAD_CHUNK = 256u << 10;
 
 enum OsId : uint8_t { OS_LINUX = 1, OS_WINDOWS = 2, OS_MACOS = 3 };
+// Clients and silos must run the same OS, so that both agree on file name
+// rules (case sensitivity, reserved characters).
+#ifdef _WIN32
+static const uint8_t BUP_LOCAL_OS = OS_WINDOWS;
+#else
+static const uint8_t BUP_LOCAL_OS = OS_LINUX;
+#endif
+const char* os_name(uint8_t os);
 
 enum MsgType : uint8_t {
     MSG_HELLO = 1,
@@ -106,7 +114,7 @@ struct Reader {
 struct HelloMsg {
     uint32_t magic = BUP_MAGIC;
     uint32_t protocol = BUP_PROTOCOL_VERSION;
-    uint8_t os = OS_LINUX;
+    uint8_t os = BUP_LOCAL_OS;
     std::string username;
     std::string password;
     std::string software_version;
@@ -114,7 +122,7 @@ struct HelloMsg {
 
 struct HelloOkMsg {
     uint32_t protocol = BUP_PROTOCOL_VERSION;
-    uint8_t os = OS_LINUX;
+    uint8_t os = BUP_LOCAL_OS;
     std::string silo_name;
     std::string software_version;
 };
@@ -127,7 +135,7 @@ struct ErrorMsg {
 struct WireEntry {
     uint8_t type = ENT_FILE;
     std::string name;
-    uint64_t size = 0;
+    uint64_t size = 0;     // symlinks: 1 for a Windows directory symlink, else 0
     int64_t mtime_ns = 0;
     int64_t btime_ns = 0;  // creation time, 0 if unknown
     std::string target;    // symlink target
@@ -135,7 +143,7 @@ struct WireEntry {
 
 struct DirListMsg {
     uint32_t req_id = 0;
-    std::string dir;  // absolute client path, e.g. "/home/john/projects"
+    std::string dir;  // absolute client path, e.g. "/home/john/projects" or "/C/Users/john" (see wire_path())
     int64_t dir_mtime_ns = 0;
     std::vector<WireEntry> entries;
 };

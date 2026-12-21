@@ -6,9 +6,6 @@
 #include "common/util.h"
 #include "common/wire.h"
 
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <gtk/gtk.h>
 #include <openssl/ssl.h>
 
@@ -748,8 +745,8 @@ static void on_tree_remove(GtkButton*, Panel* p)
     if (delete_rules) {
         // Keep bup.log (history); drop the rules so the folder is no longer a backup tree.
         std::string bupdir = path_join(dir, ".bup");
-        unlink(path_join(bupdir, "config.json").c_str());
-        rmdir(bupdir.c_str());  // only succeeds when empty
+        os_unlink(path_join(bupdir, "config.json"));
+        os_rmdir(bupdir);  // only succeeds when empty
     }
     app_refresh(p->app);
     panel_reload_lists(p);

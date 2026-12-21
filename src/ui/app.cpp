@@ -3,13 +3,11 @@
 #include "common/util.h"
 #include "ui/idle.h"
 #include "ui/panel.h"
+#include "ui/platform.h"
 
-#include <errno.h>
-#include <limits.h>
-#include <stdio.h>
-#include <unistd.h>
+#include <stdint.h>
 
-#include <gtk/gtk.h>
+#include <memory>
 
 enum MenuId {
     MENU_OPEN = 1,
@@ -176,9 +174,8 @@ static void append_log(App* a, const std::string& line)
     if (a->panel) panel_append_log(a->panel, line);
 }
 
-static gboolean flush_lines(gpointer data)
+static void flush_lines(App* a)
 {
-    App* a = (App*)data;
     std::vector<std::string> lines;
     {
         std::lock_guard<std::mutex> lk(a->queue_mu);
@@ -187,22 +184,13 @@ static gboolean flush_lines(gpointer data)
     }
     for (const std::string& l : lines) append_log(a, l);
     if (!lines.empty()) a->activity = lines.back();
-    return G_SOURCE_REMOVE;
 }
 
-struct RunDone {
-    App* a;
-    BackupRunResult res;
-};
-
-static gboolean backup_done(gpointer data)
+static void backup_done(App* a, const BackupRunResult& r)
 {
-    RunDone* d = (RunDone*)data;
-    App* a = d->a;
     flush_lines(a);
     if (a->worker.joinable()) a->worker.join();
     a->running = false;
-    const BackupRunResult& r = d->res;
     if (r.lock_busy) {
         // A `bup backup` from the command line holds the lock; not a failure.
         append_log(a, "Another backup is already running; will try again later.");
@@ -222,9 +210,7 @@ static gboolean backup_done(gpointer data)
     }
     LOGI("backup run finished: ok=%d busy=%d %s", r.ok, r.lock_busy, a->last_error.c_str());
     a->activity.clear();
-    delete d;
     app_refresh(a);
-    return G_SOURCE_REMOVE;
 }
 
 void app_start_backup(App* a, bool scheduled)
@@ -255,15 +241,15 @@ void app_start_backup(App* a, bool scheduled)
             a->queued_lines.push_back(line);
             if (!a->flush_queued) {
                 a->flush_queued = true;
-                g_idle_add(flush_lines, a);
+                ui_post([a] { flush_lines(a); });
             }
         };
         BackupRunOptions opt;
         opt.cancel = &a->cancel;
         opt.wait_for_lock = false;
-        RunDone* d = new RunDone{a, BackupRunResult()};
-        run_backups(g, trees, opt, &printer, &d->res);
-        g_idle_add(backup_done, d);
+        auto res = std::make_shared<BackupRunResult>();
+        run_backups(g, trees, opt, &printer, res.get());
+        ui_post([a, res] { backup_done(a, *res); });
     });
     app_refresh(a);
 }
@@ -294,82 +280,13 @@ void app_quit(App* a)
         a->cancel = true;
         LOGI("quit: cancelling running backup");
         for (int i = 0; i < 100 && a->running; i++) {
-            while (g_main_context_iteration(nullptr, FALSE)) {
-            }
-            if (a->running) g_usleep(50000);
+            ui_pump_events();
+            if (a->running) os_sleep_ms(50);
         }
         if (a->running && a->worker.joinable()) a->worker.detach();  // stuck in I/O; process exit ends it
     }
     LOGI("quit");
-    g_application_quit(G_APPLICATION(a->gtk));
-}
-
-// ---- desktop integration ------------------------------------------------------------
-
-static const char* APP_DESKTOP_ID = "io.github.juj.bup.desktop";
-
-static std::string self_exe()
-{
-    char buf[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
-    if (n <= 0) return "bup_ui";
-    buf[n] = 0;
-    return buf;
-}
-
-static std::string desktop_entry(bool autostart)
-{
-    std::string e = "[Desktop Entry]\n"
-                     "Type=Application\n"
-                     "Name=bup backup\n"
-                     "Comment=Continuous backups to your bup silos\n"
-                     "Exec=\"" + self_exe() + "\"" + (autostart ? " --background" : "") + "\n"
-                     "Icon=drive-harddisk\n"
-                     "Terminal=false\n"
-                     "Categories=Utility;Archiving;\n"
-                     "StartupNotify=" + (autostart ? "false" : "true") + "\n";
-    if (autostart) e += "X-GNOME-Autostart-enabled=true\n";
-    return e;
-}
-
-static std::string config_home()
-{
-    const char* x = getenv("XDG_CONFIG_HOME");
-    return x && *x ? x : home_dir() + "/.config";
-}
-
-static std::string data_home()
-{
-    const char* x = getenv("XDG_DATA_HOME");
-    return x && *x ? x : home_dir() + "/.local/share";
-}
-
-static std::string autostart_path() { return config_home() + "/autostart/" + APP_DESKTOP_ID; }
-
-bool autostart_enabled() { return access(autostart_path().c_str(), F_OK) == 0; }
-
-static bool write_or_remove(const std::string& path, bool on, const std::string& content, std::string* err)
-{
-    if (!on) {
-        if (unlink(path.c_str()) != 0 && errno != ENOENT) {
-            *err = "cannot remove " + path + ": " + errno_str();
-            return false;
-        }
-        return true;
-    }
-    make_dirs(path_dirname(path), 0755);
-    if (!write_file_atomic(path, content, 0644)) {
-        *err = "cannot write " + path + ": " + errno_str();
-        return false;
-    }
-    return true;
-}
-
-bool set_autostart(bool on, std::string* err) { return write_or_remove(autostart_path(), on, desktop_entry(true), err); }
-
-bool set_launcher(bool on, std::string* err)
-{
-    return write_or_remove(data_home() + "/applications/" + APP_DESKTOP_ID, on, desktop_entry(false), err);
+    ui_quit();
 }
 
 void app_menu_clicked(App* a, int id)

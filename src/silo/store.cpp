@@ -2,18 +2,9 @@
 #include "common/log.h"
 #include "common/util.h"
 
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
-#include <linux/fs.h>
-#include <linux/magic.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
-#include <sys/ioctl.h>
-#include <sys/stat.h>
-#include <sys/vfs.h>
-#include <unistd.h>
 
 #include <algorithm>
 
@@ -47,19 +38,7 @@ static std::string object_path(SiloStore* s, const Sha256& sha)
     return s->objects_dir + "/" + hex.substr(0, 2) + "/" + hex;
 }
 
-static void set_times(int dirfd_or_fd, const char* path, int64_t mtime_ns, int flags)
-{
-    struct timespec ts[2];
-    ts[0].tv_sec = mtime_ns / 1000000000LL;
-    ts[0].tv_nsec = mtime_ns % 1000000000LL;
-    if (ts[0].tv_nsec < 0) {
-        ts[0].tv_sec -= 1;
-        ts[0].tv_nsec += 1000000000LL;
-    }
-    ts[1] = ts[0];
-    if (path) utimensat(dirfd_or_fd, path, ts, flags);
-    else futimens(dirfd_or_fd, ts);
-}
+static bool is_file(const std::string& path, FileInfo* fi) { return os_stat(path, false, fi) && fi->kind == FK_FILE; }
 
 static bool meta_matches(const NodeMeta& m, const WireEntry& e)
 {
@@ -182,7 +161,7 @@ static bool write_compacted_journal(SiloStore* s, std::string* err)
     for (auto& kv : s->dirs) keys.push_back(kv.first);
     std::sort(keys.begin(), keys.end());
     std::string tmp = s->journal_path + ".new";
-    FILE* f = fopen(tmp.c_str(), "w");
+    FILE* f = os_fopen(tmp, "w");
     if (!f) {
         *err = "cannot write " + tmp + ": " + errno_str();
         return false;
@@ -193,10 +172,10 @@ static bool write_compacted_journal(SiloStore* s, std::string* err)
             if (kv.second.type != ENT_DIR) fprintf(f, "%s\n", line_entry(rel_join(d, kv.first), kv.second).c_str());
     }
     fflush(f);
-    fsync(fileno(f));
+    os_fsync_file(f);
     bool ok = !ferror(f);
     fclose(f);
-    if (!ok || rename(tmp.c_str(), s->journal_path.c_str()) != 0) {
+    if (!ok || !os_rename(tmp, s->journal_path)) {
         *err = "cannot replace journal: " + errno_str();
         return false;
     }
@@ -224,120 +203,87 @@ static bool object_available(SiloStore* s, const Sha256& sha, uint64_t size)
 {
     auto it = s->objects.find(sha);
     if (it == s->objects.end() || it->second != size) return false;
-    struct stat st;
-    if (lstat(object_path(s, sha).c_str(), &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == size)
-        return true;
+    FileInfo fi;
+    if (is_file(object_path(s, sha), &fi) && fi.size == size) return true;
     LOGW("object %s missing from content store; forgetting it", sha.hex().c_str());
     objects_forget(s, sha);
     return false;
 }
 
+// Calls fn(path, sha, info) for every object in the content store.
+template <class F>
+static void for_each_object(const std::string& objects_dir, F fn)
+{
+    std::vector<std::string> subs, names;
+    os_list_dir(objects_dir, &subs);
+    for (const std::string& sub : subs) {
+        if (sub.size() != 2) continue;
+        std::string dir = objects_dir + "/" + sub;
+        if (!os_list_dir(dir, &names)) continue;
+        for (const std::string& n : names) {
+            Sha256 sha;
+            FileInfo fi;
+            if (Sha256::from_hex(n, &sha) && is_file(dir + "/" + n, &fi)) fn(dir + "/" + n, sha, fi);
+        }
+    }
+}
+
 static void scan_objects(SiloStore* s)
 {
-    DIR* top = opendir(s->objects_dir.c_str());
-    if (!top) return;
-    struct dirent* de;
-    while ((de = readdir(top)) != nullptr) {
-        if (strlen(de->d_name) != 2 || de->d_name[0] == '.') continue;
-        std::string sub = s->objects_dir + "/" + de->d_name;
-        DIR* d = opendir(sub.c_str());
-        if (!d) continue;
-        struct dirent* oe;
-        while ((oe = readdir(d)) != nullptr) {
-            Sha256 sha;
-            if (!Sha256::from_hex(oe->d_name, &sha)) continue;
-            struct stat st;
-            if (lstat((sub + "/" + oe->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode))
-                objects_add(s, sha, (uint64_t)st.st_size);
-        }
-        closedir(d);
+    for_each_object(s->objects_dir,
+                    [&](const std::string&, const Sha256& sha, const FileInfo& fi) { objects_add(s, sha, fi.size); });
+}
+
+static bool copy_content(const std::string& src, const std::string& dst)
+{
+    int sfd = os_open_read(src, false);
+    if (sfd < 0) return false;
+    int dfd = os_open_write(dst, true, 0644);
+    if (dfd < 0) {
+        os_close(sfd);
+        return false;
     }
-    closedir(top);
+    char buf[1 << 16];
+    int64_t n;
+    bool ok = true;
+    while (ok && (n = os_read(sfd, buf, sizeof buf)) != 0) ok = n > 0 && os_write_all(dfd, buf, (size_t)n);
+    os_close(dfd);
+    os_close(sfd);
+    if (!ok) os_unlink(dst);
+    return ok;
 }
 
 // Copies `src` to a new file `dst` (which must not exist), using the cheapest
 // mechanism the filesystem supports. Returns "reflink", "hardlink", "copy" or "".
-static const char* materialize(const std::string& src, const std::string& dst, int64_t mtime_ns)
+static const char* materialize(const std::string& src, const std::string& dst, const NodeMeta& m)
 {
-    int sfd = open(src.c_str(), O_RDONLY | O_CLOEXEC);
-    if (sfd < 0) return "";
     // 1. Reflink: shares data blocks but keeps separate metadata (btrfs, xfs).
-    int dfd = open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
-    if (dfd < 0) {
-        close(sfd);
-        return "";
-    }
-    if (ioctl(dfd, FICLONE, sfd) == 0) {
-        set_times(dfd, nullptr, mtime_ns, 0);
-        close(dfd);
-        close(sfd);
+    if (os_reflink(src, dst)) {
+        os_set_readonly(dst);
+        os_set_times(dst, m.mtime_ns, m.btime_ns);
         return "reflink";
     }
-    close(dfd);
-    unlink(dst.c_str());
-
     // 2. Hardlink to the content store object.
-    if (link(src.c_str(), dst.c_str()) == 0) {
-        struct stat st;
+    if (os_hardlink(src, dst)) {
+        FileInfo fi;
         // All links share one inode; set the timestamp only for the first
         // user-visible copy so existing copies keep theirs.
-        if (stat(dst.c_str(), &st) == 0 && st.st_nlink <= 2) set_times(AT_FDCWD, dst.c_str(), mtime_ns, 0);
-        close(sfd);
+        if (os_stat(dst, false, &fi) && fi.nlink <= 2) os_set_times(dst, m.mtime_ns, m.btime_ns);
         return "hardlink";
     }
-
     // 3. Full copy.
-    dfd = open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
-    if (dfd < 0) {
-        close(sfd);
-        return "";
-    }
-    bool ok = true;
-    char buf[1 << 16];
-    for (;;) {
-        ssize_t n = read(sfd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) {
-            ok = false;
-            break;
-        }
-        if (n == 0) break;
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t w = write(dfd, buf + off, (size_t)(n - off));
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) {
-                ok = false;
-                break;
-            }
-            off += w;
-        }
-        if (!ok) break;
-    }
-    if (ok) {
-        fchmod(dfd, 0444);
-        set_times(dfd, nullptr, mtime_ns, 0);
-    }
-    close(dfd);
-    close(sfd);
-    if (!ok) {
-        unlink(dst.c_str());
-        return "";
-    }
+    if (!copy_content(src, dst)) return "";
+    os_set_readonly(dst);
+    os_set_times(dst, m.mtime_ns, m.btime_ns);
     return "copy";
 }
 
 static std::string partial_name(SiloStore* s, const std::string& dir)
 {
-    return dir + "/.bup-partial-" + std::to_string(getpid()) + "-" + std::to_string(++s->tmp_counter);
+    return dir + "/.bup-partial-" + std::to_string(os_getpid()) + "-" + std::to_string(++s->tmp_counter);
 }
 
 // ---- archiving (versioning) -----------------------------------------------------
-
-static bool lstat_exists(const std::string& p, struct stat* st)
-{
-    return lstat(p.c_str(), st) == 0;
-}
 
 // Renames the on-disk entry `dir/name` to a versioned name that is free.
 // File versions are named after the version's modification time; directory
@@ -348,13 +294,10 @@ static bool rename_to_version(const std::string& dir, const std::string& name, b
     std::string ts = version_timestamp((time_t)when_sec);
     for (int counter = 0; counter < 100000; counter++) {
         std::string cand = is_dir ? versioned_dir_name(name, ts, counter) : versioned_file_name(name, ts, counter);
-        if (cand.size() > 255) cand = cand.substr(cand.size() - 255);
+        cand = fit_component(cand);
         std::string to = dir + "/" + cand;
-        struct stat st;
-        if (lstat_exists(to, &st)) continue;
-        // renameat2(RENAME_NOREPLACE) would close the tiny race; all writers
-        // hold the store lock, so plain rename is enough here.
-        if (rename((dir + "/" + name).c_str(), to.c_str()) != 0) {
+        if (os_exists(to)) continue;
+        if (!os_rename_noreplace(dir + "/" + name, to)) {
             LOGE("rename %s/%s -> %s failed: %s", dir.c_str(), name.c_str(), cand.c_str(), errno_str().c_str());
             return false;
         }
@@ -374,9 +317,9 @@ static void archive_entry(SiloStore* s, const std::string& reldir, const std::st
     NodeMeta m = eit->second;
     std::string rel = rel_join(reldir, name);
     std::string dir = disk_path(s, reldir);
-    struct stat st;
-    if (lstat_exists(dir + "/" + name, &st)) {
-        bool is_dir = S_ISDIR(st.st_mode);
+    FileInfo fi;
+    if (os_stat(dir + "/" + name, false, &fi)) {
+        bool is_dir = fi.kind == FK_DIR;
         int64_t when = is_dir || m.mtime_ns == 0 ? now_seconds() : m.mtime_ns / 1000000000LL;
         std::string newname;
         if (rename_to_version(dir, name, is_dir, when, &newname))
@@ -392,11 +335,11 @@ static void archive_entry(SiloStore* s, const std::string& reldir, const std::st
 // overwrite: move it aside.
 static void move_aside_untracked(SiloStore* s, const std::string& dir, const std::string& name)
 {
-    struct stat st;
-    if (!lstat_exists(dir + "/" + name, &st)) return;
-    bool is_dir = S_ISDIR(st.st_mode);
+    FileInfo fi;
+    if (!os_stat(dir + "/" + name, false, &fi)) return;
+    bool is_dir = fi.kind == FK_DIR;
     std::string newname;
-    if (rename_to_version(dir, name, is_dir, is_dir ? now_seconds() : st.st_mtime, &newname))
+    if (rename_to_version(dir, name, is_dir, is_dir ? now_seconds() : fi.mtime_ns / 1000000000LL, &newname))
         LOGW("moved untracked %s/%s aside to %s", dir.c_str(), name.c_str(), newname.c_str());
 }
 
@@ -412,8 +355,7 @@ static void clear_slot(SiloStore* s, const std::string& reldir, const std::strin
 static bool ensure_dir(SiloStore* s, const std::string& rel)
 {
     if (s->dirs.count(rel)) {
-        struct stat st;
-        if (stat(disk_path(s, rel).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return true;
+        if (os_is_dir(disk_path(s, rel))) return true;
         // Directory vanished from disk (removed by an admin): forget it.
         tree_remove(s, rel);
         journal_write(s, "X\t" + percent_encode(rel));
@@ -429,9 +371,9 @@ static bool ensure_dir(SiloStore* s, const std::string& rel)
     auto it = siblings.find(name);
     if (it != siblings.end() && it->second.type != ENT_DIR) archive_entry(s, parent, name);
     std::string path = disk_path(s, rel);
-    struct stat st;
-    if (lstat_exists(path, &st) && !S_ISDIR(st.st_mode)) move_aside_untracked(s, disk_path(s, parent), name);
-    if (mkdir(path.c_str(), 0755) != 0 && errno != EEXIST) {
+    FileInfo fi;
+    if (os_stat(path, false, &fi) && fi.kind != FK_DIR) move_aside_untracked(s, disk_path(s, parent), name);
+    if (!os_mkdir(path, 0755) && errno != EEXIST) {
         LOGE("mkdir %s failed: %s", path.c_str(), errno_str().c_str());
         return false;
     }
@@ -446,15 +388,16 @@ static bool place_file(SiloStore* s, const std::string& reldir, const std::strin
 {
     std::string dir = disk_path(s, reldir);
     std::string tmp = partial_name(s, dir);
-    const char* h = materialize(object_path(s, m.sha), tmp, m.mtime_ns);
+    const char* h = materialize(object_path(s, m.sha), tmp, m);
     if (!*h) {
         LOGE("cannot materialize %s/%s: %s", dir.c_str(), name.c_str(), errno_str().c_str());
         return false;
     }
     clear_slot(s, reldir, name);
-    if (rename(tmp.c_str(), (dir + "/" + name).c_str()) != 0) {
+    // Never replaces: if the old version could not be moved away, keep it.
+    if (!os_rename_noreplace(tmp, dir + "/" + name)) {
         LOGE("rename into place failed for %s/%s: %s", dir.c_str(), name.c_str(), errno_str().c_str());
-        unlink(tmp.c_str());
+        os_unlink(tmp);
         return false;
     }
     tree_set_entry(s, rel_join(reldir, name), m);
@@ -468,57 +411,61 @@ static bool place_file(SiloStore* s, const std::string& reldir, const std::strin
 static void update_meta(SiloStore* s, const std::string& reldir, const std::string& name, const NodeMeta& m)
 {
     std::string path = disk_path(s, reldir) + "/" + name;
-    struct stat st;
-    if (lstat(path.c_str(), &st) == 0 && st.st_nlink <= 2) set_times(AT_FDCWD, path.c_str(), m.mtime_ns, 0);
+    FileInfo fi;
+    if (os_stat(path, false, &fi) && fi.nlink <= 2) os_set_times(path, m.mtime_ns, m.btime_ns);
     tree_set_entry(s, rel_join(reldir, name), m);
     journal_write(s, line_entry(rel_join(reldir, name), m));
 }
 
 // ---- public API -------------------------------------------------------------
 
-static void try_enable_compression(SiloStore* s)
+// Stores a symlink as `path`. Windows allows creating symlinks only in
+// Developer Mode or as administrator; otherwise the link is kept as a small
+// text file holding the target, like git does.
+static bool create_symlink(const std::string& path, const WireEntry& e)
 {
-    struct statfs sf;
-    if (statfs(s->root.c_str(), &sf) != 0 || sf.f_type != BTRFS_SUPER_MAGIC) return;
-    int fd = open(s->root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return;
-    int flags = 0;
-    if (ioctl(fd, FS_IOC_GETFLAGS, &flags) == 0) {
-        if (flags & FS_COMPR_FL) s->compression = true;
-        else {
-            flags |= FS_COMPR_FL;
-            s->compression = ioctl(fd, FS_IOC_SETFLAGS, &flags) == 0;
-        }
-    }
-    close(fd);
-    LOGI("btrfs detected; transparent compression %s", s->compression ? "enabled" : "could not be enabled");
+    if (os_symlink(e.target, path, e.size != 0)) return true;
+#ifdef _WIN32
+    if (errno != EPERM && errno != ENOSYS) return false;
+    int fd = os_open_write(path, true, 0644);
+    if (fd < 0) return false;
+    bool ok = os_write_all(fd, e.target.data(), e.target.size());
+    os_close(fd);
+    if (ok) os_set_readonly(path);
+    else os_unlink(path);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+// Does `path` hold what create_symlink() made?
+static bool symlink_present(const std::string& path)
+{
+    FileInfo fi;
+    if (!os_stat(path, false, &fi)) return false;
+#ifdef _WIN32
+    if (fi.kind == FK_FILE) return true;
+#endif
+    return fi.kind == FK_SYMLINK;
 }
 
 static void clean_tmp_dir(SiloStore* s)
 {
-    DIR* d = opendir(s->tmp_dir.c_str());
-    if (!d) return;
-    struct dirent* de;
-    while ((de = readdir(d)) != nullptr)
-        if (de->d_name[0] != '.') unlink((s->tmp_dir + "/" + de->d_name).c_str());
-    closedir(d);
+    std::vector<std::string> names;
+    os_list_dir(s->tmp_dir, &names);
+    for (const std::string& n : names) os_unlink(s->tmp_dir + "/" + n);
 }
 
 static bool lock_root(const std::string& meta_dir, int* fd_out, std::string* err)
 {
     std::string lock = meta_dir + "/lock";
-    int fd = open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) {
-        *err = "cannot open " + lock + ": " + errno_str();
-        return false;
-    }
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        *err = "silo root is in use by another bups process (" + lock + ")";
-        close(fd);
-        return false;
-    }
-    *fd_out = fd;
-    return true;
+    bool busy;
+    *fd_out = os_lock_file(lock, &busy);
+    if (*fd_out >= 0) return true;
+    if (busy) *err = "silo root is in use by another bups process (" + native_path(lock) + ")";
+    else *err = "cannot open " + native_path(lock) + ": " + errno_str();
+    return false;
 }
 
 bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
@@ -529,11 +476,14 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
     s->tmp_dir = s->meta_dir + "/tmp";
     s->journal_path = s->meta_dir + "/index.journal";
     if (!make_dirs(s->root, 0755) || !make_dirs(s->objects_dir, 0700) || !make_dirs(s->tmp_dir, 0700)) {
-        *err = "cannot create silo directories under " + s->root + ": " + errno_str();
+        *err = "cannot create silo directories under " + native_path(s->root) + ": " + errno_str();
         return false;
     }
     if (!lock_root(s->meta_dir, &s->lock_fd, err)) return false;
-    try_enable_compression(s);
+    s->compression = os_enable_compression(s->root);
+    // New files inherit the setting from the directory they are created in.
+    if (s->compression) os_enable_compression(s->tmp_dir);
+    LOGI("transparent compression: %s", s->compression ? s->compression : "not available");
     clean_tmp_dir(s);
 
     s->dirs.clear();
@@ -554,7 +504,7 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
     }
     if (bad) LOGW("journal: %zu malformed lines ignored", bad);
     if (!write_compacted_journal(s, err)) return false;
-    s->journal = fopen(s->journal_path.c_str(), "a");
+    s->journal = os_fopen(s->journal_path, "a");
     if (!s->journal) {
         *err = "cannot open journal: " + errno_str();
         return false;
@@ -570,7 +520,7 @@ void store_sync(SiloStore* s)
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->journal) {
         fflush(s->journal);
-        fsync(fileno(s->journal));
+        os_fsync_file(s->journal);
     }
 }
 
@@ -580,7 +530,7 @@ void store_close(SiloStore* s)
     std::lock_guard<std::mutex> lk(s->mu);
     if (s->journal) fclose(s->journal);
     s->journal = nullptr;
-    if (s->lock_fd >= 0) close(s->lock_fd);
+    if (s->lock_fd >= 0) os_close(s->lock_fd);
     s->lock_fd = -1;
 }
 
@@ -612,7 +562,7 @@ void store_dir_list(SiloStore* s, const std::string& reldir, const DirListMsg& m
     out->actions.assign(m.entries.size(), ACT_REJECTED);
     if (!ensure_dir(s, reldir)) return;
 
-    std::map<std::string, size_t> listed;
+    std::map<std::string, size_t, NameLess> listed;
     std::vector<std::string> names(m.entries.size());
     for (size_t i = 0; i < m.entries.size(); i++) {
         names[i] = escape_component(m.entries[i].name);
@@ -645,21 +595,19 @@ void store_dir_list(SiloStore* s, const std::string& reldir, const DirListMsg& m
         if (e.type == ENT_DIR) {
             if (ensure_dir(s, rel)) out->actions[i] = ACT_DIR;
         } else if (e.type == ENT_SYMLINK) {
-            struct stat st;
-            if (cur && cur->type == ENT_SYMLINK && cur->target == e.target && lstat_exists(dir + "/" + name, &st) &&
-                S_ISLNK(st.st_mode)) {
+            if (cur && cur->type == ENT_SYMLINK && cur->target == e.target && symlink_present(dir + "/" + name)) {
                 out->actions[i] = ACT_UNCHANGED;
                 continue;
             }
             std::string tmp = partial_name(s, dir);
-            if (symlink(e.target.c_str(), tmp.c_str()) != 0) {
+            if (!create_symlink(tmp, e)) {
                 LOGE("symlink %s failed: %s", rel.c_str(), errno_str().c_str());
                 continue;
             }
-            set_times(AT_FDCWD, tmp.c_str(), e.mtime_ns, AT_SYMLINK_NOFOLLOW);
+            os_set_times(tmp, e.mtime_ns, e.btime_ns);
             clear_slot(s, reldir, name);
-            if (rename(tmp.c_str(), (dir + "/" + name).c_str()) != 0) {
-                unlink(tmp.c_str());
+            if (!os_rename_noreplace(tmp, dir + "/" + name)) {
+                os_unlink(tmp);
                 continue;
             }
             NodeMeta nm;
@@ -671,8 +619,8 @@ void store_dir_list(SiloStore* s, const std::string& reldir, const DirListMsg& m
             out->actions[i] = ACT_UPDATED;
         } else if (e.type == ENT_FILE) {
             if (cur && meta_matches(*cur, e)) {
-                struct stat st;
-                if (lstat_exists(dir + "/" + name, &st) && S_ISREG(st.st_mode)) {
+                FileInfo fi;
+                if (is_file(dir + "/" + name, &fi)) {
                     out->actions[i] = ACT_UNCHANGED;
                     continue;
                 }
@@ -704,9 +652,8 @@ void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, H
 
         auto& children = s->dirs[reldir];
         auto it = children.find(name);
-        struct stat st;
         if (it != children.end() && it->second.type == ENT_FILE && it->second.sha == h.sha &&
-            it->second.size == h.size && lstat_exists(disk_path(s, reldir) + "/" + name, &st)) {
+            it->second.size == h.size && os_exists(disk_path(s, reldir) + "/" + name)) {
             update_meta(s, reldir, name, nm);  // e.g. touched, content unchanged
             out->actions[i] = ACT_UPDATED;
         } else if (object_available(s, h.sha, h.size)) {
@@ -724,12 +671,9 @@ void store_hashes(SiloStore* s, const std::string& reldir, const HashesMsg& m, H
 
 std::string store_new_tmp(SiloStore* s, int* fd)
 {
-    std::string tmpl = s->tmp_dir + "/upload-XXXXXX";
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    *fd = mkostemp(buf.data(), O_CLOEXEC);
-    if (*fd < 0) return "";
-    return std::string(buf.data());
+    std::string path;
+    *fd = os_open_temp(s->tmp_dir, "upload-", &path);
+    return path;
 }
 
 bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::string& name_in, const std::string& tmp_path,
@@ -739,29 +683,29 @@ bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::str
     std::lock_guard<std::mutex> lk(s->mu);
     std::string name = escape_component(name_in);
     if (name.empty()) {
-        unlink(tmp_path.c_str());
+        os_unlink(tmp_path);
         *err = "invalid file name";
         return false;
     }
     if (!ensure_dir(s, reldir)) {
-        unlink(tmp_path.c_str());
+        os_unlink(tmp_path);
         *err = "cannot create directory";
         return false;
     }
     // Add content to the object store (or drop the duplicate upload).
     if (object_available(s, sha, size)) {
-        unlink(tmp_path.c_str());
+        os_unlink(tmp_path);
         *action = ACT_LINKED;
     } else {
         std::string obj = object_path(s, sha);
         make_dirs(path_dirname(obj), 0700);
-        chmod(tmp_path.c_str(), 0444);
-        if (rename(tmp_path.c_str(), obj.c_str()) != 0) {
+        os_set_readonly(tmp_path);
+        if (!os_rename(tmp_path, obj)) {
             *err = "cannot store object: " + errno_str();
-            unlink(tmp_path.c_str());
+            os_unlink(tmp_path);
             return false;
         }
-        set_times(AT_FDCWD, obj.c_str(), mtime_ns, 0);
+        os_set_times(obj, mtime_ns, btime_ns);
         objects_add(s, sha, size);
         *action = ACT_NEED_UPLOAD;
     }
@@ -774,9 +718,8 @@ bool store_commit_upload(SiloStore* s, const std::string& reldir, const std::str
     nm.sha = sha;
     auto& children = s->dirs[reldir];
     auto it = children.find(name);
-    struct stat st;
     if (it != children.end() && it->second.type == ENT_FILE && it->second.sha == sha &&
-        lstat_exists(disk_path(s, reldir) + "/" + name, &st)) {
+        os_exists(disk_path(s, reldir) + "/" + name)) {
         update_meta(s, reldir, name, nm);
         return true;
     }
@@ -800,7 +743,7 @@ void store_apply_dir_mtimes(SiloStore* s, std::vector<std::pair<std::string, int
     });
     for (auto& d : list) {
         if (!s->dirs.count(d.first) || d.second == 0) continue;
-        set_times(AT_FDCWD, disk_path(s, d.first).c_str(), d.second, AT_SYMLINK_NOFOLLOW);
+        os_set_times(disk_path(s, d.first), d.second, 0);
     }
 }
 
@@ -835,31 +778,15 @@ bool store_gc(const std::string& root, uint64_t* removed, uint64_t* bytes, std::
     if (!lock_root(meta_dir, &lock_fd, err)) return false;
     *removed = 0;
     *bytes = 0;
-    DIR* top = opendir(objects_dir.c_str());
-    if (top) {
-        struct dirent* de;
-        while ((de = readdir(top)) != nullptr) {
-            if (strlen(de->d_name) != 2 || de->d_name[0] == '.') continue;
-            std::string sub = objects_dir + "/" + de->d_name;
-            DIR* d = opendir(sub.c_str());
-            if (!d) continue;
-            struct dirent* oe;
-            while ((oe = readdir(d)) != nullptr) {
-                if (oe->d_name[0] == '.') continue;
-                std::string p = sub + "/" + oe->d_name;
-                struct stat st;
-                // nlink == 1: only the content store references it. (Reflinked
-                // and copied backups never share the inode, so their objects are
-                // collected too; the backup files themselves stay intact.)
-                if (lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 1 && unlink(p.c_str()) == 0) {
-                    (*removed)++;
-                    *bytes += (uint64_t)st.st_size;
-                }
-            }
-            closedir(d);
+    for_each_object(objects_dir, [&](const std::string& path, const Sha256&, const FileInfo& fi) {
+        // nlink == 1: only the content store references it. (Reflinked
+        // and copied backups never share the inode, so their objects are
+        // collected too; the backup files themselves stay intact.)
+        if (fi.nlink == 1 && os_unlink(path)) {
+            (*removed)++;
+            *bytes += fi.size;
         }
-        closedir(top);
-    }
-    close(lock_fd);
+    });
+    os_close(lock_fd);
     return true;
 }

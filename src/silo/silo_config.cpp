@@ -13,7 +13,7 @@ std::string default_silo_config_path() { return bup_home_dir() + "/silo.json"; }
 
 static std::string expand_home(const std::string& p)
 {
-    if (p.size() >= 1 && p[0] == '~' && (p.size() == 1 || p[1] == '/')) return home_dir() + p.substr(1);
+    if (p.size() >= 1 && p[0] == '~' && (p.size() == 1 || p[1] == '/' || p[1] == '\\')) return home_dir() + p.substr(1);
     return p;
 }
 
@@ -21,7 +21,7 @@ bool load_silo_config(const std::string& path, SiloConfig* cfg, std::string* err
 {
     std::string text;
     if (!read_whole_file(path, &text)) {
-        *err = "cannot read " + path + " (run 'bups init <root>' first)";
+        *err = "cannot read " + native_path(path) + " (run 'bups init <root>' first)";
         return false;
     }
     try {
@@ -44,14 +44,16 @@ bool load_silo_config(const std::string& path, SiloConfig* cfg, std::string* err
             }
         }
     } catch (const std::exception& e) {
-        *err = "invalid " + path + ": " + e.what();
+        *err = "invalid " + native_path(path) + ": " + e.what();
         return false;
     }
     if (cfg->root.empty()) {
-        *err = path + ": \"root\" is not set";
+        *err = native_path(path) + ": \"root\" is not set";
         return false;
     }
     cfg->root = normalize_path(cfg->root);
+    cfg->cert = normalize_path(cfg->cert);
+    cfg->key = normalize_path(cfg->key);
     return true;
 }
 
@@ -59,17 +61,17 @@ bool save_silo_config(const SiloConfig& cfg, std::string* err)
 {
     json j;
     j["name"] = cfg.name;
-    j["root"] = cfg.root;
+    j["root"] = native_path(cfg.root);
     j["bind"] = cfg.bind;
     j["port"] = cfg.port;
-    j["cert"] = cfg.cert;
-    j["key"] = cfg.key;
+    j["cert"] = native_path(cfg.cert);
+    j["key"] = native_path(cfg.key);
     j["users"] = json::object();
     for (auto& kv : cfg.users)
         j["users"][kv.first] = {{"salt", kv.second.salt_hex}, {"hash", kv.second.hash_hex}, {"iterations", kv.second.iterations}};
     make_dirs(path_dirname(cfg.path), 0700);
     if (!write_file_atomic(cfg.path, j.dump(2) + "\n", 0600)) {
-        *err = "cannot write " + cfg.path;
+        *err = "cannot write " + native_path(cfg.path);
         return false;
     }
     return true;

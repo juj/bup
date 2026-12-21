@@ -1,15 +1,36 @@
 cmake_minimum_required(VERSION 3.16)
+
+if(CMAKE_HOST_WIN32)
+  # Dependencies come from vcpkg, linked statically so that the programs need
+  # no DLLs. tools/build_windows.cmd installs it into build-vcpkg/.
+  if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+    foreach(dir "$ENV{VCPKG_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/build-vcpkg")
+      if(dir AND EXISTS "${dir}/scripts/buildsystems/vcpkg.cmake")
+        set(CMAKE_TOOLCHAIN_FILE "${dir}/scripts/buildsystems/vcpkg.cmake" CACHE FILEPATH "")
+      endif()
+    endforeach()
+  endif()
+  if(NOT DEFINED VCPKG_TARGET_TRIPLET)
+    set(VCPKG_TARGET_TRIPLET x64-windows-static CACHE STRING "")
+  endif()
+  if(VCPKG_TARGET_TRIPLET MATCHES "-static$")
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  endif()
+endif()
+
+# Before project(), which would default to Debug on Windows.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "")
+endif()
+
 project(bup VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo)
-endif()
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "bup currently supports Linux only")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WIN32)
+  message(FATAL_ERROR "bup currently supports Linux and Windows only")
 endif()
 
 find_package(OpenSSL 3.0 REQUIRED)
@@ -18,6 +39,13 @@ find_package(nlohmann_json 3.9 REQUIRED)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
   add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+elseif(MSVC)
+  add_compile_options(/W3 /utf-8 /permissive- /EHsc)
+  add_link_options(/INCREMENTAL:NO /OPT:REF /OPT:ICF)  # leaves out unused code
+endif()
+if(WIN32)
+  add_compile_definitions(UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 NTDDI_VERSION=0x0A000006
+                          _CRT_SECURE_NO_WARNINGS)
 endif()
 
 add_library(bup_common STATIC
@@ -28,6 +56,12 @@ add_library(bup_common STATIC
   src/common/tls.cpp
   src/common/net.cpp
 )
+if(WIN32)
+  target_sources(bup_common PRIVATE src/common/os_win.cpp)
+  target_link_libraries(bup_common PUBLIC ws2_32 shell32 ole32 advapi32)
+else()
+  target_sources(bup_common PRIVATE src/common/os_posix.cpp)
+endif()
 target_include_directories(bup_common PUBLIC src)
 target_compile_definitions(bup_common PUBLIC BUP_VERSION_STRING="${PROJECT_VERSION}")
 target_link_libraries(bup_common PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
@@ -45,6 +79,7 @@ add_library(bup_client_lib STATIC
   src/client/scan.cpp
   src/client/session.cpp
   src/client/backup_run.cpp
+  src/client/status.cpp
   src/client/commands.cpp
 )
 target_link_libraries(bup_client_lib PUBLIC bup_common nlohmann_json::nlohmann_json)
@@ -55,27 +90,52 @@ target_link_libraries(bups PRIVATE bups_lib)
 add_executable(bup src/client/client_main.cpp)
 target_link_libraries(bup PRIVATE bup_client_lib)
 
-# bup_ui: tray daemon + settings window (GTK 3). Optional: skipped when GTK is missing.
-find_package(PkgConfig)
-if(PkgConfig_FOUND)
-  pkg_check_modules(GTK3 IMPORTED_TARGET gtk+-3.0)
-endif()
-
-# Scheduling logic without GTK, so the unit tests can cover it.
+# Scheduling logic without a UI toolkit, so the unit tests can cover it.
 add_library(bup_ui_core STATIC src/ui/schedule.cpp)
 target_link_libraries(bup_ui_core PUBLIC bup_client_lib)
 
-if(GTK3_FOUND)
-  add_executable(bup_ui
-    src/ui/bup_ui_main.cpp
+# bup_ui: tray daemon + settings window.
+if(WIN32)
+  add_executable(bup_ui WIN32
     src/ui/app.cpp
-    src/ui/panel.cpp
-    src/ui/tray.cpp
-    src/ui/idle.cpp
+    src/ui/win/main.cpp
+    src/ui/win/panel.cpp
+    src/ui/win/form.cpp
+    src/ui/win/tray.cpp
+    src/ui/win/idle.cpp
+    src/ui/win/desktop.cpp
+    src/ui/win/bup_ui.rc
+    src/ui/win/bup_ui.manifest
   )
-  target_link_libraries(bup_ui PRIVATE bup_ui_core PkgConfig::GTK3)
+  target_link_libraries(bup_ui PRIVATE bup_ui_core comctl32 gdi32 gdiplus user32 uxtheme shlwapi)
+
+  # Explorer extension that shows the backup state on file icons.
+  add_library(bup_overlay SHARED
+    src/overlay/overlay.cpp
+    src/overlay/overlay_state.cpp
+    src/overlay/overlay.def
+    src/overlay/overlay.rc
+  )
+  target_link_libraries(bup_overlay PRIVATE bup_client_lib shlwapi)
 else()
-  message(STATUS "GTK 3 not found (apt install libgtk-3-dev): bup_ui will not be built")
+  # GTK 3. Optional: skipped when missing.
+  find_package(PkgConfig)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(GTK3 IMPORTED_TARGET gtk+-3.0)
+  endif()
+  if(GTK3_FOUND)
+    add_executable(bup_ui
+      src/ui/app.cpp
+      src/ui/gtk/main.cpp
+      src/ui/gtk/panel.cpp
+      src/ui/gtk/tray.cpp
+      src/ui/gtk/idle.cpp
+      src/ui/gtk/desktop.cpp
+    )
+    target_link_libraries(bup_ui PRIVATE bup_ui_core PkgConfig::GTK3)
+  else()
+    message(STATUS "GTK 3 not found (apt install libgtk-3-dev): bup_ui will not be built")
+  endif()
 endif()
 
 include(CTest)
@@ -86,10 +146,25 @@ if(BUILD_TESTING)
 
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_FOUND)
-    add_test(NAME integration_tests
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/integration_test.py
-              --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
-    if(TARGET bup_ui)
+    # One entry per test class, so that `ctest -j4` runs them in parallel.
+    foreach(suite TestBackup TestRules TestFileTypes TestSilosAndSecurity TestStatusAndCli)
+      add_test(NAME integration_${suite}
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/integration_test.py
+                --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups> ${suite})
+    endforeach()
+    if(WIN32)
+      foreach(suite TestTray TestWindow)
+        add_test(NAME ui_${suite}
+          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test_win.py
+                  --ui $<TARGET_FILE:bup_ui> --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups> ${suite})
+      endforeach()
+      add_executable(bup_overlay_probe test/overlay_probe.cpp)
+      target_link_libraries(bup_overlay_probe PRIVATE bup_common gdi32 comctl32)
+      add_test(NAME overlay_tests
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/overlay_test.py
+                --probe $<TARGET_FILE:bup_overlay_probe> --dll $<TARGET_FILE:bup_overlay>
+                --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
+    elseif(TARGET bup_ui)
       add_test(NAME ui_tests
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test.py
                 --ui $<TARGET_FILE:bup_ui> --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)

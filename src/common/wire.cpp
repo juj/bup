@@ -1,5 +1,15 @@
 #include "common/wire.h"
 
+const char* os_name(uint8_t os)
+{
+    switch (os) {
+    case OS_LINUX: return "Linux";
+    case OS_WINDOWS: return "Windows";
+    case OS_MACOS: return "macOS";
+    }
+    return "unknown";
+}
+
 const char* action_name(uint8_t a)
 {
     switch (a) {

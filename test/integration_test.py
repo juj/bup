@@ -5,11 +5,15 @@ Starts real bups servers on ephemeral ports and drives the real bup
 client against them. Every test gets its own temporary HOME directories for
 the silo and the client(s), so nothing touches the user's configuration.
 
+On Windows the silos listen on 127.0.0.1 only, so no firewall prompt appears.
+Creating symlinks there needs Developer Mode.
+
 usage: integration_test.py --bup build/bup --silo build/bups [-v] [unittest args]
 """
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import socket
@@ -26,11 +30,23 @@ import unittest
 BUP = None
 SILO = None
 PROTOCOL_VERSION = 1
+WINDOWS = os.name == "nt"
+OS_ID = 2 if WINDOWS else 1        # must match the silo's
+OTHER_OS_ID = 1 if WINDOWS else 2
 MAGIC = 0x42555031
 
 
 # ---------------------------------------------------------------------------
 # helpers
+
+def home_env(home):
+    """Environment in which `home` is the user's home directory."""
+    env = dict(os.environ, HOME=home)
+    if WINDOWS:
+        env.update(USERPROFILE=home, APPDATA=os.path.join(home, "AppData", "Roaming"),
+                   LOCALAPPDATA=os.path.join(home, "AppData", "Local"))
+    return env
+
 
 class Silo:
     """A bups process with its own HOME and root."""
@@ -39,11 +55,18 @@ class Silo:
         self.home = os.path.join(base, name + "_home")
         self.root = os.path.join(base, name + "_root")
         os.makedirs(self.home)
-        self.env = dict(os.environ, HOME=self.home)
+        self.env = home_env(self.home)
         self.name = name
         self.proc = None
         self.port = None
         run([SILO, "init", self.root, "--name", name], env=self.env)
+        if WINDOWS:
+            cfg_path = os.path.join(self.home, ".bup", "silo.json")
+            with open(cfg_path) as f:
+                cfg = json.load(f)
+            cfg["bind"] = "127.0.0.1"
+            with open(cfg_path, "w") as f:
+                json.dump(cfg, f)
         for account, password in (accounts or {"JOHN": "pw-john"}).items():
             self.add_user(account, password)
 
@@ -58,7 +81,7 @@ class Silo:
         args = [SILO, "--verbose", "serve", "--port", str(self.port or 0), "--port-file", port_file]
         self.proc = subprocess.Popen(args, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(100):
-            if os.path.exists(port_file):
+            if os.path.exists(port_file):  # written atomically
                 with open(port_file) as f:
                     self.port = int(f.read())
                 return self
@@ -82,7 +105,7 @@ class Silo:
 
     def output(self):
         try:
-            with open(os.path.join(self.home, "silo.out")) as f:
+            with open(os.path.join(self.home, "silo.out"), encoding="utf-8", errors="replace") as f:
                 return f.read()
         except OSError:
             return ""
@@ -91,7 +114,9 @@ class Silo:
         return run([SILO, "fingerprint"], env=self.env).stdout.strip()
 
     def path(self, account, client_path, *rest):
-        return os.path.join(self.root, account, client_path.lstrip("/"), *rest)
+        """Where the silo keeps `client_path` (C:\\x is stored below C\\x)."""
+        drive, tail = os.path.splitdrive(client_path)
+        return os.path.join(self.root, account, drive.rstrip(":"), tail.lstrip("/\\"), *rest)
 
 
 class Client:
@@ -100,7 +125,7 @@ class Client:
     def __init__(self, base, name="client"):
         self.home = os.path.join(base, name + "_home")
         os.makedirs(self.home)
-        self.env = dict(os.environ, HOME=self.home)
+        self.env = home_env(self.home)
 
     def bup(self, *args, cwd=None, input=None, check=True):
         return run([BUP] + list(args), env=self.env, cwd=cwd, input=input, check=check)
@@ -111,7 +136,8 @@ class Client:
 
 
 def run(args, env=None, cwd=None, input=None, check=True, timeout=120):
-    p = subprocess.run(args, env=env, cwd=cwd, input=input, capture_output=True, text=True, timeout=timeout)
+    p = subprocess.run(args, env=env, cwd=cwd, input=input, capture_output=True, encoding="utf-8",
+                       timeout=timeout)
     if check and p.returncode != 0:
         raise AssertionError("command failed (%d): %s\nstdout:\n%s\nstderr:\n%s"
                              % (p.returncode, " ".join(args), p.stdout, p.stderr))
@@ -120,9 +146,8 @@ def run(args, env=None, cwd=None, input=None, check=True, timeout=120):
 
 def write(path, data, mtime=None):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    mode = "wb" if isinstance(data, bytes) else "w"
-    with open(path, mode) as f:
-        f.write(data)
+    with open(path, "wb") as f:
+        f.write(data if isinstance(data, bytes) else data.encode())
     if mtime is not None:
         os.utime(path, (mtime, mtime))
 
@@ -174,7 +199,7 @@ class RawClient:
         self.buf = self.buf[5 + n:]
         return t, payload
 
-    def hello(self, user, password, version=PROTOCOL_VERSION, os_id=1):
+    def hello(self, user, password, version=PROTOCOL_VERSION, os_id=OS_ID):
         payload = struct.pack(">IIB", MAGIC, version, os_id) + s32(user.encode()) + s32(password.encode()) + s32(b"test")
         self.send(1, payload)
         return self.recv()
@@ -205,9 +230,12 @@ class BupTestCase(unittest.TestCase):
             for s in self.silos:
                 sys.stderr.write("\n--- %s output ---\n%s" % (s.name, s.output()))
         for root, dirs, files in os.walk(self.base):
-            for d in dirs:
+            # Windows cannot delete read-only files.
+            for d in dirs + (files if WINDOWS else []):
+                path = os.path.join(root, d)
                 try:
-                    os.chmod(os.path.join(root, d), 0o755)
+                    if not os.path.islink(path):
+                        os.chmod(path, 0o755)
                 except OSError:
                     pass
         shutil.rmtree(self.base, ignore_errors=True)
@@ -405,7 +433,9 @@ class TestBackup(BupTestCase):
 
     def test_special_names(self):
         silo, client = self.setup_tree()
-        names = ["with space.txt", "tab\there", "new\nline", "ünïcödé ✓.txt", "a.$2020-01-01-000000.txt"]
+        names = ["with space.txt", "ünïcödé ✓.txt", "日本語.txt", "emoji 😀.txt", "a.$2020-01-01-000000.txt"]
+        if not WINDOWS:
+            names += ["tab\there", "new\nline"]
         for n in names:
             write(os.path.join(self.data, n), n)
         client.bup("backup", cwd=self.data)
@@ -511,7 +541,6 @@ class TestRules(BupTestCase):
     def test_config_files(self):
         silo, client = self.setup_tree()
         client.bup("ignore", "*.pdb", cwd=self.data)
-        import json
         with open(os.path.join(self.data, ".bup", "config.json")) as f:
             cfg = json.load(f)
         self.assertEqual(cfg["include"], ["*"])
@@ -519,7 +548,19 @@ class TestRules(BupTestCase):
         with open(os.path.join(client.home, ".bup", "config.json")) as f:
             gcfg = json.load(f)
         self.assertIn(self.data, gcfg["roots"])
-        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(client.home, ".bup", "config.json")).st_mode), 0o600)
+        # Files with secrets are accessible to their owner only.
+        for path in [os.path.join(client.home, ".bup", "config.json"), os.path.join(silo.home, ".bup", "silo.json"),
+                     os.path.join(silo.home, ".bup", "silo_key.pem")]:
+            if not WINDOWS:
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+            elif not path.endswith("silo.json"):  # rewritten by this test
+                acl = run(["powershell", "-NoProfile", "-Command",
+                           "(Get-Acl -LiteralPath '%s').Sddl" % path]).stdout.strip()
+                dacl = acl[acl.index("D:"):]
+                self.assertTrue(dacl.startswith("D:P"), acl)  # nothing inherited
+                self.assertEqual(dacl.count("(A;"), 3, acl)   # SYSTEM, administrators, the user
+                for sid in (";WD)", ";BU)", ";AU)"):  # Everyone, Users, Authenticated Users
+                    self.assertNotIn(sid, dacl)
 
 
 class TestFileTypes(BupTestCase):
@@ -532,9 +573,11 @@ class TestFileTypes(BupTestCase):
         os.symlink("target.txt", os.path.join(self.data, "rel_link"))
         os.symlink(os.path.join(self.data, "target.txt"), os.path.join(self.data, "abs_link"))
         os.symlink(os.path.join(outside, "ext.txt"), os.path.join(self.data, "out_link"))
-        os.symlink(os.path.join(outside, "extdir"), os.path.join(self.data, "out_dir_link"))
+        os.symlink(os.path.join(outside, "extdir"), os.path.join(self.data, "out_dir_link"), target_is_directory=True)
         os.makedirs(os.path.join(self.data, "realdir"))
-        os.symlink("realdir", os.path.join(self.data, "in_dir_link"))
+        os.symlink("realdir", os.path.join(self.data, "in_dir_link"), target_is_directory=True)
+        write(os.path.join(self.data, "realdir", "inner.txt"), "inner")
+        os.symlink(os.path.join("realdir", "inner.txt"), os.path.join(self.data, "deep_link"))
         os.symlink("nowhere", os.path.join(self.data, "dangling"))
         client.bup("backup", cwd=self.data)
 
@@ -546,11 +589,69 @@ class TestFileTypes(BupTestCase):
         self.assertEqual(read(os.path.join(dst, "out_link")), b"external content")
         self.assertFalse(os.path.lexists(os.path.join(dst, "out_dir_link")))  # not followed
         self.assertEqual(os.readlink(os.path.join(dst, "in_dir_link")), "realdir")
+        self.assertEqual(read(os.path.join(dst, "in_dir_link", "inner.txt")), b"inner")
+        self.assertEqual(read(os.path.join(dst, "deep_link")), b"inner")
         self.assertEqual(os.readlink(os.path.join(dst, "dangling")), "nowhere")
 
         out = client.bup("backup", cwd=self.data).stdout
         self.assertIn("0 uploaded", out)
 
+    @unittest.skipUnless(WINDOWS, "Windows only")
+    def test_windows_junctions_and_sparse_files_skipped(self):
+        silo, client = self.setup_tree()
+        outside = os.path.join(self.base, "outside")
+        write(os.path.join(outside, "x.txt"), "x")
+        run(["cmd", "/c", "mklink", "/J", os.path.join(self.data, "junction"), outside])
+        sparse = os.path.join(self.data, "sparse")
+        write(sparse, b"\1" * (1 << 20))
+        run(["fsutil", "sparse", "setflag", sparse])
+        run(["fsutil", "sparse", "setrange", sparse, "0", str(1 << 20)])  # punch a hole
+        full = os.path.join(self.data, "flagged_but_full")  # sparse attribute, but no holes
+        write(full, b"\1" * 200000)
+        run(["fsutil", "sparse", "setflag", full])
+        out = client.bup("backup", cwd=self.data).stdout
+        self.assertIn("not following mount point", out)
+        self.assertIn("skipping sparse file", out)
+        self.assertEqual(listdir(silo.path("JOHN", self.data)), ["flagged_but_full"])
+
+    @unittest.skipUnless(WINDOWS, "Windows only")
+    def test_windows_metadata_case_and_long_paths(self):
+        silo, client = self.setup_tree()
+        src = os.path.join(self.data, "Doc.txt")
+        write(src, "doc")
+        hidden = os.path.join(self.data, "hidden.txt")
+        write(hidden, "h")
+        run(["attrib", "+h", "+r", hidden])
+        deep = "\\\\?\\" + os.path.join(self.data, *["d" * 60] * 5)  # beyond MAX_PATH
+        os.makedirs(deep)
+        write(os.path.join(deep, "deep.txt"), "deep")
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(os.stat(os.path.join(dst, "Doc.txt")).st_ctime_ns, os.stat(src).st_ctime_ns,
+                         "creation time preserved")
+        self.assertEqual(read(os.path.join(dst, "hidden.txt")), b"h")
+        self.assertEqual(read("\\\\?\\" + os.path.join(dst, *["d" * 60] * 5, "deep.txt")), b"deep")
+        # However the directory is spelled, it is the same tree on the silo.
+        out = client.bup("backup", self.data.upper().replace("\\", "/")).stdout
+        self.assertIn("0 uploaded", out)
+        self.assertIn("0 archived", out)
+        self.assertIn("3 unchanged", out)
+        # Files kept open by other programs do not get lost: reported, others proceed.
+        write(os.path.join(self.data, "new.txt"), "new")
+        lock = subprocess.Popen(["powershell", "-NoProfile", "-Command",
+                                 "$f=[IO.File]::Open('%s','Create','ReadWrite','None'); 'ready'; [Console]::In.ReadLine()"
+                                 % os.path.join(self.data, "locked.txt")],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(lock.stdout.readline().strip(), "ready")
+            p = client.bup("backup", cwd=self.data, check=False)
+        finally:
+            lock.communicate("\n")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertRegex(p.stdout, "FAILED .*locked.txt")
+        self.assertEqual(read(os.path.join(dst, "new.txt")), b"new")
+
+    @unittest.skipIf(WINDOWS, "FIFOs and Unix sockets")
     def test_special_files_skipped(self):
         silo, client = self.setup_tree()
         os.mkfifo(os.path.join(self.data, "fifo"))
@@ -606,7 +707,7 @@ class TestSilosAndSecurity(BupTestCase):
         self.assertIn("upgrade the silo", msg)
         c.close()
         c = RawClient(silo.port)
-        t, payload = c.hello("JOHN", "pw-john", os_id=2)  # Windows client
+        t, payload = c.hello("JOHN", "pw-john", os_id=OTHER_OS_ID)
         self.assertEqual(t, 3)
         self.assertEqual(parse_error(payload)[0], 4)
         c.close()

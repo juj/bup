@@ -3,6 +3,7 @@
 
 #include "client/config.h"
 #include "client/scan.h"
+#include "common/os.h"
 #include "common/sha256.h"
 
 #include <stdint.h>
@@ -36,8 +37,8 @@ struct Printer {
     std::mutex mu;
     bool show_unchanged = false;  // list files that needed no transfer (--verbose)
     std::function<void(const std::string& line, bool is_error)> sink;
-    void line(const std::string& prefix, const char* fmt, ...) __attribute__((format(printf, 3, 4)));
-    void error(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+    void line(const std::string& prefix, const char* fmt, ...) BUP_PRINTF(3, 4);
+    void error(const char* fmt, ...) BUP_PRINTF(2, 3);
     void emit(const std::string& text, bool is_error);
 };
 

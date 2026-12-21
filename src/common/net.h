@@ -43,6 +43,8 @@ int tcp_accept(int listen_fd, std::string* peer);
 // Connects with a timeout. Returns the non-blocking fd or -1.
 int tcp_connect(const std::string& host, uint16_t port, int timeout_ms, std::string* err);
 uint16_t socket_local_port(int fd);
+bool socket_wait_readable(int fd, int timeout_ms);
+void socket_close(int fd);
 
 // Wraps `fd` in TLS and performs the handshake within `timeout_ms`.
 bool conn_start(Conn* c, int fd, SSL_CTX* ctx, bool is_server, int timeout_ms);
