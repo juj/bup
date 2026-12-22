@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bup - the personal cloud backup software</title>
+<meta name="description" content="Bup is a free tool for backing up data on your Windows, Linux or Mac, continuously, to one or more silos that you own.">
+<meta property="og:title" content="Bup - the personal cloud backup software">
+<meta property="og:description" content="Set up backups once. Every version is kept as a plain file on machines that you own.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/rokkitt.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+@font-face{font-family:Rokkitt;font-weight:400 800;font-display:swap;src:url(fonts/rokkitt.woff2) format("woff2")}
+@property --a{syntax:"<color>";inherits:true;initial-value:#79c0e6}
+@property --b{syntax:"<color>";inherits:true;initial-value:#ffe0bd}
+@property --h1{syntax:"<color>";inherits:true;initial-value:#7fae5c}
+@property --h2{syntax:"<color>";inherits:true;initial-value:#4b8445}
+@property --ink{syntax:"<color>";inherits:true;initial-value:#14251d}
+
+:root{color-scheme:light;--ok:#2e8f3d;--wait:#e8730c;--sx:51%;--sy:70%;scroll-snap-type:y mandatory;scroll-behavior:smooth;
+  --a:#79c0e6;--b:#ffe0bd;--h1:#7fae5c;--h2:#4b8445;--ink:#14251d;transition:--a 1s,--b 1s,--h1 1s,--h2 1s,--ink .4s}
+/* The sky follows the day, from one page to the next. */
+:root[data-page="2"]{--a:#4fb2ea;--b:#d6f1ff;--sx:56%;--sy:12%}
+:root[data-page="3"]{--a:#ffcb3d;--b:#ffeeb5;--h1:#a9ab45;--h2:#6d7d31;--sx:56%;--sy:10%}
+:root[data-page="4"]{--a:#ff9a62;--b:#ffdc9c;--h1:#99904a;--h2:#5f6a35;--sx:88%;--sy:48%}
+:root[data-page="5"]{--a:#0d1838;--b:#33488a;--h1:#2d4a58;--h2:#172f3c;--ink:#fff;--sx:94%;--sy:120%}
+:root[data-page="6"]{--a:#a9e0d6;--b:#fff2cc;--h1:#8cbb62;--h2:#4f8a48;--sx:80%;--sy:20%}
+:root[data-page="7"]{--a:#86cdf2;--b:#f3fbff;--sx:52%;--sy:15%}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;color:var(--ink);background:var(--a);font:18px/1.55 system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
+a{color:inherit;text-underline-offset:.2em}
+:focus-visible{outline:3px solid var(--ink);outline-offset:4px;border-radius:4px}
+
+/* ---- the scene, fixed behind the text ---- */
+#stage{position:fixed;inset:0;overflow:hidden;background:linear-gradient(var(--a),var(--b) 80%)}
+#stage>*{position:absolute}
+#sun{left:var(--sx);top:var(--sy);width:110px;height:110px;margin:-55px;border-radius:50%;background:#fff6d2;box-shadow:0 0 0 22px #fff6d244,0 0 0 52px #fff6d222;transition:left 1.2s,top 1.2s}
+#moon{right:7%;top:14%;width:74px;height:74px;border-radius:50%;box-shadow:inset -18px -8px 0 0 #f4efd8;opacity:0;transition:opacity .8s}
+#stars{left:47%;top:0;opacity:0;transition:opacity .8s;width:53%;height:65%}
+[data-page="5"] #moon,[data-page="5"] #stars{opacity:1}
+.hill{left:0;bottom:0;width:100%}
+#far{height:34%;fill:var(--h1)}
+#near{height:17%;fill:var(--h2)}
+#scene{right:4.5vw;bottom:9vh;width:min(47vw,96vh);overflow:visible}
+#scene text{font:600 22px system-ui,"Segoe UI",Roboto,sans-serif;fill:#14251d}
+#scene .mono{font:600 21px Consolas,Menlo,"DejaVu Sans Mono",monospace}
+#cam{transition:transform 1.1s cubic-bezier(.5,0,.2,1)}
+[data-page="3"] #cam{transform:translate(-285px,-215px) scale(1.5)}
+[data-page="4"] #cam{transform:translate(-22px,157px) scale(.72)}
+[data-page="5"] #cam,[data-page="6"] #cam{transform:translate(130px,0)}
+/* .p24 = shown on pages 2 and 4, and so on */
+.on{opacity:0;transition:opacity .5s}
+[data-page="1"] .p1,[data-page="2"] .p2,[data-page="3"] .p3,[data-page="4"] .p4,[data-page="5"] .p5,[data-page="6"] .p6,[data-page="7"] .p7{opacity:1;transition-delay:.35s}
+.sheet{offset-path:path("M150 440C190 130 400 70 430 190");offset-rotate:0deg;offset-distance:var(--d)}
+.wire{fill:none;stroke:#fff;stroke-width:6;stroke-linecap:round;stroke-dasharray:2 18}
+
+/* ---- text ---- */
+header{position:fixed;z-index:3;inset:0 0 auto;display:flex;justify-content:space-between;align-items:center;padding:14px max(5vw,16px);font:700 26px/1 Rokkitt,Rockwell,Georgia,serif}
+header a{display:flex;align-items:center;gap:10px;min-height:44px;text-decoration:none}
+header span{display:flex;gap:24px;font-size:21px}
+header span a{text-decoration:underline}
+header img{width:30px}
+main{position:relative;z-index:1}
+section{min-height:100vh;min-height:100svh;scroll-snap-align:start;display:flex;flex-direction:column;justify-content:center;padding:84px 0 17vh max(5vw,16px);width:min(44vw,660px)}
+.js section>*{transition:opacity .35s;opacity:.12}
+.js section.now>*{opacity:1}
+h1,h2{font-family:Rokkitt,Rockwell,Georgia,serif;font-weight:750;line-height:1;letter-spacing:-.01em;margin:0 0 .5em;text-wrap:balance}
+h1{font-size:clamp(42px,5.6vw,84px)}
+h2{font-size:clamp(35px,4.1vw,60px)}
+h2 em{font-style:normal;text-decoration:underline;text-decoration-thickness:.07em;text-underline-offset:.12em}
+p{margin:0 0 1em;max-width:36em}
+.why{display:grid;grid-template-columns:1.9em 1fr}
+.lead{font-size:1.2em}
+ol{margin:0;padding-left:1.3em;font-size:16px;line-height:1.45}
+li{margin-bottom:10px}li::marker{font-weight:700}
+code{font:14.5px/1.5 Consolas,Menlo,"DejaVu Sans Mono",monospace}
+li>code{font-weight:700;white-space:nowrap}
+pre{margin:5px 0 0;padding:8px 14px;border-radius:8px;background:#14251d;color:#e9f6ec;overflow-x:auto}
+#get-started{justify-content:start;padding-top:76px}
+.next{align-self:start;display:inline-flex;align-items:center;min-height:50px;padding:0 24px;border-radius:25px;background:#14251d;color:#fff;font-weight:600;text-decoration:none}
+.next:hover{background:#2e8f3d}
+nav{position:fixed;z-index:3;right:10px;top:50%;transform:translateY(-50%)}
+nav a{display:grid;place-items:center;width:32px;height:36px}
+nav i{width:13px;height:13px;border-radius:50%;border:2px solid #fff;background:var(--wait);box-shadow:0 1px 3px #0006;transition:transform .3s,background .3s}
+nav .done i{background:var(--ok)}
+nav [aria-current] i{transform:scale(1.55)}
+footer{position:relative;z-index:2;scroll-snap-align:end;background:#14251d;color:#fff;padding:26px max(5vw,16px);display:flex;flex-wrap:wrap;gap:6px 28px;align-items:center}
+footer a{min-height:44px;display:inline-flex;align-items:center}
+footer span{margin-right:auto}
+
+@media(max-width:820px){
+  body{font-size:16px}
+  .lead{font-size:1.1em}
+  section{width:auto;justify-content:start;padding:76px 48px 40svh 16px}
+  #scene{right:4vw;left:4vw;bottom:5svh;width:auto;height:33svh;margin:auto}
+  h1{font-size:42px}h2{font-size:33px}
+  /* The commands need the room: no picture here. */
+  [data-page="7"] #scene,[data-page="7"] .hill,[data-page="7"] #sun{opacity:0}
+  /* Pages can be taller than the screen: the header must not cover their text. */
+  header{position:absolute}
+  nav{right:2px}
+  #sun{width:70px;height:70px;margin:-35px}
+  :root[data-page="3"],:root[data-page="6"]{--sx:84%;--sy:60%}
+  :root[data-page="4"]{--sy:62%}
+  #stars{left:0;top:42%;width:100%;height:24%}
+  [data-page="3"] #cam{transform:translate(-200px,-120px) scale(1.25)}
+}
+@media(min-width:520px) and (max-width:820px){#scene{height:44svh}section{padding-bottom:50svh}}
+@media(max-width:519px) and (max-height:720px){#scene{height:25svh}section{padding-bottom:26svh}#moon,#stars{display:none}[data-page="3"] #cam{transform:none}}
+@media(max-width:820px){#get-started{padding-bottom:40px}}
+@media(max-width:400px){header span{gap:16px;font-size:19px}}
+/* Low windows: the text is taller than the screen, so do not force positions. */
+@media(max-height:600px){:root{scroll-snap-type:none}}
+@media(prefers-reduced-motion:no-preference){
+  .sheet{animation:fly 5s linear infinite;animation-delay:var(--t)}
+  [data-page="2"] .sheet{animation-duration:2.4s}
+  .wire{animation:dash 1.2s linear infinite}
+  [data-page="2"] #sun{animation:day 14s linear infinite}
+}
+@keyframes fly{0%{offset-distance:0;opacity:0}12%{opacity:1}85%{opacity:1}100%{offset-distance:100%;opacity:0}}
+@keyframes dash{to{stroke-dashoffset:-20}}
+@keyframes day{0%{left:-8%;top:75%}25%{left:22%;top:24%}50%{left:50%;top:10%}75%{left:78%;top:24%}100%{left:108%;top:75%}}
+@media(prefers-reduced-motion:reduce){:root{scroll-behavior:auto}*,:root{transition:none!important}}
+</style>
+</head>
+<body>
+
+<div id="stage" aria-hidden="true">
+  <svg id="stars" preserveAspectRatio="none"></svg>
+  <div id="sun"></div><div id="moon"></div>
+  <svg class="hill" id="far" viewBox="0 0 100 40" preserveAspectRatio="none"><path d="M0 27C14 20 28 20 44 23S74 27 100 11V40H0Z"/></svg>
+  <svg class="hill" id="near" viewBox="0 0 100 40" preserveAspectRatio="none"><path d="M0 12C22 0 40 14 60 9S88 2 100 8V40H0Z"/></svg>
+
+  <svg id="scene" viewBox="0 0 720 600">
+    <defs>
+      <linearGradient id="metal"><stop stop-color="#f7fafb"/><stop offset=".45" stop-color="#d3dde2"/><stop offset="1" stop-color="#8397a2"/></linearGradient>
+      <linearGradient id="roof"><stop stop-color="#e2574a"/><stop offset="1" stop-color="#97261f"/></linearGradient>
+      <symbol id="silo" viewBox="-100 -400 200 420" overflow="visible">
+        <ellipse cx="34" cy="2" rx="118" ry="13" fill="#0003"/>
+        <path d="M-80 0V-300H80V0Q0 14-80 0Z" fill="url(#metal)"/>
+        <path d="M34 7V-300H80V0Q60 5 34 7Z" fill="#33505e33"/>
+        <path d="M-80-60Q0-46 80-60M-80-120Q0-106 80-120M-80-180Q0-166 80-180M-80-240Q0-226 80-240" fill="none" stroke="#6d838f" stroke-width="4"/>
+        <path d="M-88-296C-84-350-44-384 0-388C44-384 84-350 88-296Q0-278-88-296Z" fill="url(#roof)"/>
+        <path d="M-70-306C-64-342-36-366-8-374" fill="none" stroke="#fff8" stroke-width="6" stroke-linecap="round"/>
+        <rect x="-13" y="-400" width="26" height="18" rx="4" fill="#7d1e19"/>
+      </symbol>
+      <symbol id="tick" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="#fff"/><circle cx="8" cy="8" r="6.7" fill="#2e8f3d"/><path d="M4.6 8.4 7 10.8l4.4-5.2" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+      <symbol id="folder" viewBox="0 0 34 28"><path d="M1 5a3 3 0 0 1 3-3h9l4 4h13a3 3 0 0 1 3 3v15a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3Z" fill="#e9a21b"/><path d="M1 11h32v13a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3Z" fill="#ffc64a"/></symbol>
+      <symbol id="page" viewBox="0 0 34 40"><path d="M3 2h19l9 9v27H3Z" fill="#fff" stroke="#51656f" stroke-width="2"/><path d="M22 2v9h9Z" fill="#b9c8cf"/><path d="M9 18h16M9 24h16M9 30h10" stroke="#8fa3ad" stroke-width="2.5"/></symbol>
+      <clipPath id="hatch"><rect x="370" y="272" width="120" height="250" rx="12"/></clipPath>
+    </defs>
+
+    <g id="cam">
+      <g class="on p4">
+        <g transform="translate(-22 0)"><path d="M585 566V474l95-62 95 62v92Z" fill="#f4e6cf"/><path d="M570 482 680 404l110 78-10 14-100-70-100 70Z" fill="#7a3b2a"/><rect x="606" y="500" width="44" height="66" fill="#7a3b2a"/><rect x="664" y="500" width="36" height="32" fill="#8fd3f4"/></g>
+        <use href="#silo" x="690" y="196" width="180" height="378"/>
+        <use href="#silo" x="905" y="250" width="140" height="294"/>
+      </g>
+      <use href="#silo" x="330" y="150" width="200" height="420"/>
+      <use class="on p1 p2 p5 p6 p7" href="#tick" x="394" y="290" width="72" height="72"/>
+      <g class="on p3">
+        <rect x="364" y="266" width="132" height="262" rx="16" fill="#51656f"/>
+        <rect x="370" y="272" width="120" height="250" rx="12" fill="#2b3a42"/>
+        <g id="heap" clip-path="url(#hatch)"></g>
+      </g>
+      <g class="on p1 p2 p4 p7">
+        <ellipse cx="160" cy="566" rx="120" ry="11" fill="#0003"/>
+        <path d="M80 500H226V566H80Z" fill="#c98f4e"/><path d="M190 500h36v66h-36Z" fill="#a06a32"/><path d="M80 522H226M80 545H226" stroke="#8a5a2a" stroke-width="3"/>
+        <rect x="88" y="396" width="130" height="90" rx="8" fill="#26343b"/><rect x="96" y="404" width="114" height="74" rx="3" fill="#8fd3f4"/>
+        <use href="#folder" x="106" y="414" width="34" height="28"/><use href="#folder" x="152" y="414" width="34" height="28"/><use href="#folder" x="106" y="446" width="34" height="28"/>
+        <path d="M70 488H236L226 502H80Z" fill="#dfe6ea"/>
+      </g>
+      <g class="on p1 p2 p7">
+        <g class="sheet" style="--d:5%;--t:0s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
+        <g class="sheet" style="--d:28%;--t:-.6s"><use href="#folder" x="-19" y="-16" width="38" height="32"/></g>
+        <g class="sheet" style="--d:52%;--t:-1.2s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
+        <g class="sheet" style="--d:76%;--t:-1.8s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
+      </g>
+      <g class="on p4">
+        <path class="wire" d="M170 385C200 180 340 80 425 140"/><path class="wire" d="M170 385C190 20 600 0 772 180"/><path class="wire" d="M170 385C170-120 820-140 973 236"/>
+        <g style="font-size:30px" text-anchor="middle">
+          <g id="signs"></g>
+        </g>
+      </g>
+    </g>
+
+    <g class="on p5" id="versions"></g>
+
+    <g class="on p6">
+      <rect x="10" y="128" width="452" height="372" rx="14" fill="#0003"/>
+      <rect x="2" y="116" width="452" height="372" rx="14" fill="#fff"/>
+      <path d="M2 130a14 14 0 0 1 14-14H440a14 14 0 0 1 14 14v36H2Z" fill="#dbe6ea"/>
+      <text x="20" y="149" class="mono">JOHN/home/john/projects</text>
+      <g id="files"></g>
+    </g>
+  </svg>
+</div>
+
+<header><a href="#bup"><img src="icon.svg" alt="">Bup</a><span><a href="#get-started">Get started</a><a href="https://github.com/juj/bup">GitHub</a></span></header>
+
+<nav aria-label="Pages">
+  <a href="#bup" aria-label="Bup" title="Bup"><i></i></a>
+  <a href="#set-up" aria-label="Set up, not made" title="Set up, not made"><i></i></a>
+  <a href="#unorganized" aria-label="Unorganized by design" title="Unorganized by design"><i></i></a>
+  <a href="#silos" aria-label="Multiple locations" title="Multiple locations"><i></i></a>
+  <a href="#versions-kept" aria-label="Recover files" title="Recover files"><i></i></a>
+  <a href="#plain-files" aria-label="Plain files" title="Plain files"><i></i></a>
+  <a href="#get-started" aria-label="Get started" title="Get started"><i></i></a>
+</nav>
+
+<main>
+<section id="bup" class="now">
+  <h1>Bup - the personal cloud backup software</h1>
+  <p class="lead">Bup is a free tool for backing up data on your Windows, Linux or Mac. It is built on the following principles.</p>
+  <a class="next" href="#set-up">See the principles</a>
+</section>
+
+<section id="set-up">
+  <h2>Backups should not be <em>made</em>, they are <em>set up</em>.</h2>
+  <p class="why"><span>💣</span><span>Users produce new data constantly. If one has to "make backups", they would need to remember to do backups every day and hour.</span></p>
+  <p class="why"><span>💡</span><span>Instead, users set up the directories they want to be backed up, and bup saves your data <strong>at a cadence of your choice</strong>.</span></p>
+</section>
+
+<section id="unorganized">
+  <h2>Backups should be unorganized, by design.</h2>
+  <p class="why"><span>💣</span><span>With manual backups, users tend to spend a lot of time organizing backup directory structures. That is up-front wasted time, anticipating a data loss event that might never occur.</span></p>
+  <p class="why"><span>💡</span><span>Instead, users should organize backups only if there is a data loss to recover from. Bup embraces messy backup dumps of directory trees without committing to what goes where. Data is <strong>deduplicated automatically</strong> so that file and directory renaming incurs no disk cost.</span></p>
+</section>
+
+<section id="silos">
+  <h2>Backups should be easy to distribute to multiple locations.</h2>
+  <p class="why"><span>💣</span><span>Manual backups cause planning problems against scenarios like hardware failure or a house burning down, and different solutions are needed for each type of redundancy.</span></p>
+  <p class="why"><span>💡</span><span>Bup makes local backups, LAN backups and networked server backups follow the same pattern, enabling backing up to multiple locations in the form of <em>silos</em>.</span></p>
+</section>
+
+<section id="versions-kept">
+  <h2>Backups should provide a guard against maliciously overwritten files.</h2>
+  <p class="why"><span>💣</span><span>Data loss can occur from accidentally deleting files, or even from crypto ransomware attacks destroying files.</span></p>
+  <p class="why"><span>💡</span><span>Bup keeps all old copies of files, so that it is possible to restore to earlier versions.</span></p>
+</section>
+
+<section id="plain-files">
+  <h2>Backups should not rely on proprietary databases or file systems.</h2>
+  <p class="why"><span>💣</span><span>Backups stored in vendor specific formats will become difficult to recover decades later if/when the software is discontinued.</span></p>
+  <p class="why"><span>💡</span><span>Bup stores backups in the mundane EXT4/NTFS/APFS host filesystems to keep browsing, verifying and recovering backups trivial for the user. You don't need bup to recover your data.</span></p>
+</section>
+
+<section id="get-started">
+  <h2>Get started</h2>
+  <ol>
+    <li><strong>Build bup</strong> on each machine. See the <a href="https://github.com/juj/bup#building">build instructions</a> for Windows, Linux and Mac.<pre tabindex="0"><code>git clone https://github.com/juj/bup.git</code></pre></li>
+    <li><strong>Set up a silo</strong> on the machine that stores the backups.<pre tabindex="0"><code>bups init /srv/bup
+bups adduser JOHN
+bups serve</code></pre></li>
+    <li><strong>Choose what to back up</strong> on each computer.<pre tabindex="0"><code>bup silo add home nas.lan --account JOHN
+cd ~/projects
+bup include "*"
+bup backup</code></pre></li>
+    <li><strong>Let it run.</strong> Start <code>bup_ui</code> to back up on a schedule from the system tray. <code>bup_ui --install</code> starts it at every login.</li>
+  </ol>
+</section>
+</main>
+
+<footer><span>Bup - the personal cloud backup software</span><a href="https://github.com/juj/bup">Source code on GitHub</a><a href="https://github.com/juj/bup#readme">Documentation</a></footer>
+
+<script>
+{
+  const $ = s => document.querySelector(s), root = document.documentElement;
+  const set = (s, items, f) => $(s).innerHTML = items.map(f).join('');
+
+  // ---- drawings made of repeated parts ----
+  set('#stars', [...Array(70).keys()], i =>
+    `<circle cx="${(i * 61.8) % 100}%" cy="${(i * 37.7) % 97}%" r="${1 + i % 3 * .5}" fill="#fff" opacity="${.4 + i % 4 * .2}"/>`);
+  // [symbol, x, y, angle, label]
+  set('#heap', [
+    ['folder', 392, 480, -8, 'misc'], ['page', 446, 474, 24], ['folder', 424, 448, 14, 'old pc'], ['page', 378, 440, -32],
+    ['folder', 458, 430, -20, 'work'], ['folder', 390, 402, 9, 'photos'], ['page', 436, 392, 48], ['folder', 444, 356, -12, 'new (2)'],
+    ['page', 386, 362, -14], ['folder', 404, 324, 18, 'final v3']], ([s, x, y, r, t]) =>
+    `<g transform="translate(${x} ${y}) rotate(${r})"><use href="#${s}" x="-31" y="-22" width="62" height="52"/>${
+      t ? `<text y="17" text-anchor="middle" style="font-size:13px">${t}</text>` : ''}</g>`);
+  set('#signs', [[430, 105, 'This PC'], [770, 130, 'Home network'], [970, 200, 'Off-site']], ([x, y, t]) =>
+    `<rect x="${x - t.length * 9 - 14}" y="${y - 31}" width="${t.length * 18 + 28}" height="46" rx="8" fill="#fff"/><text x="${x}" y="${y + 3}" style="font-size:31px">${t}</text>`);
+  set('#versions', [
+    ['foo.txt', 'encrypted by ransomware', 0], ['foo.$2026-12-20-093000.txt', 'restore this one', 1],
+    ['foo.$2026-12-14-181500.txt', 'older version', 1], ['foo.$2026-11-30-080210.txt', 'older version', 1]], ([n, t, ok], i) =>
+    `<g transform="translate(${8 + i * 8} ${86 + i * 108})"><rect x="7" y="9" width="410" height="92" rx="12" fill="#0005"/>
+     <rect width="410" height="92" rx="12" fill="${ok ? '#fff' : '#ffd3c4'}"/>
+     ${ok ? '<use href="#tick" x="14" y="26" width="40" height="40"/>'
+          : '<circle cx="34" cy="46" r="19" fill="#c22d17"/><path d="M27 39l14 14M41 39L27 53" stroke="#fff" stroke-width="5" stroke-linecap="round"/>'}
+     <text x="68" y="38" class="mono">${n}</text><text x="68" y="70" style="font-weight:400">${t}</text></g>`);
+  set('#files', [['folder', 'thesis'], ['folder', 'holiday photos'], ['folder', 'olddir.$2026-12-21-120000'], ['page', 'foo.txt'],
+    ['page', 'foo.$2026-12-20-093000.txt']], ([s, n], i) =>
+    `<use href="#${s}" x="22" y="${184 + i * 59}" width="38" height="40"/><text x="76" y="${212 + i * 59}" class="mono">${n}</text>`);
+
+  // ---- scrolling ----
+  const pages = [...document.querySelectorAll('section')], dots = [...document.querySelectorAll('nav a')];
+  let now = -1;
+  root.classList.add('js');
+  function update() {
+    const mid = innerHeight * .5;
+    let i = pages.findIndex(p => p.getBoundingClientRect().bottom > mid);
+    if (i < 0) i = pages.length - 1;
+    if (i === now) return;
+    const first = now < 0;
+    now = i;
+    root.dataset.page = i + 1;
+    pages.forEach((p, k) => p.classList.toggle('now', k === i));
+    // Like the icon overlays: orange is still to do, green is done.
+    dots.forEach((d, k) => {
+      if (k <= i) d.classList.add('done');
+      k === i ? d.setAttribute('aria-current', 'true') : d.removeAttribute('aria-current');
+    });
+    if (!first) history.replaceState(null, '', i ? '#' + pages[i].id : location.pathname + location.search);
+  }
+  addEventListener('scroll', update, {passive: true});
+  addEventListener('resize', update);
+  update();
+
+  // One key press per page, unless a page is taller than the window.
+  addEventListener('keydown', e => {
+    const step = {ArrowDown: 1, PageDown: 1, ArrowUp: -1, PageUp: -1}[e.key];
+    if (!step || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const to = pages[now + step];
+    if (!to || pages[now].offsetHeight > innerHeight + 2) return;
+    e.preventDefault();
+    if (!e.repeat) to.scrollIntoView();
+  });
+}
+</script>
+<noscript><style>:root{scroll-snap-type:none}.p1{opacity:1}</style></noscript>
+</body>
+</html>
