@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.juj.bup</string>
+	<key>CFBundleName</key>
+	<string>bup backup</string>
+	<key>CFBundleExecutable</key>
+	<string>bup_ui</string>
+	<key>CFBundleIconFile</key>
+	<string>bup.icns</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@PROJECT_VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@PROJECT_VERSION@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>bup sends your backups to silos on your local network.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>bup reads the folders you selected for backup.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>bup reads the folders you selected for backup.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>bup reads the folders you selected for backup.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>bup reads the folders you selected for backup.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>bup reads the folders you selected for backup.</string>
+</dict>
+</plist>

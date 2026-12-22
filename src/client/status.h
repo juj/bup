@@ -16,5 +16,5 @@ int64_t backup_covered_since_ns(const GlobalConfig& g, const std::string& dir);
 
 // Tells the desktop's file manager that the state shown for these files may
 // have changed: every entry of `scan` that was modified at or after
-// `since_ns`, and the directories above. Does nothing on Linux.
+// `since_ns`, and the directories above. Windows only so far.
 void notify_backup_state_changed(const ScanResult& scan, int64_t since_ns);

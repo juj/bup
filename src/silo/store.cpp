@@ -539,7 +539,7 @@ bool store_open(SiloStore* s, const std::string& root_in, std::string* err)
             return false;
         }
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
     s->case_sensitive = false;  // see NameLess, whatever the root's own setting
 #else
     // Linux can have case insensitive filesystems too (exFAT, SMB shares).

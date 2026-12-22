@@ -8,6 +8,9 @@
 //
 // Windows (win/tray.cpp): a notification area icon. A left click activates,
 // a right click opens the menu.
+//
+// macOS (mac/tray.mm): a menu bar item. Clicks work as on Windows; a click
+// with the Control key held counts as a right click.
 #pragma once
 
 #include <functional>

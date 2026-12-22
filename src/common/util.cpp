@@ -215,10 +215,14 @@ std::string versioned_dir_name(const std::string& name, const std::string& ts, i
 
 static const size_t MAX_COMPONENT = 255;
 
-// Length in the units the file system counts: bytes, or UTF-16 on Windows.
+// Length in the units the file system counts: bytes, or UTF-16 on Windows
+// and macOS (APFS, HFS+).
+#if defined(_WIN32) || defined(__APPLE__)
+#define BUP_UTF16_NAMES
+#endif
 static size_t component_length(const std::string& name)
 {
-#ifdef _WIN32
+#ifdef BUP_UTF16_NAMES
     size_t n = 0;
     for (unsigned char c : name) n += (c & 0xC0) == 0x80 ? 0 : c >= 0xF0 ? 2 : 1;
     return n;
@@ -231,7 +235,7 @@ std::string fit_component(const std::string& name)
 {
     if (component_length(name) <= MAX_COMPONENT) return name;
     std::string out = name;
-#ifdef _WIN32
+#ifdef BUP_UTF16_NAMES
     while (component_length(out) > MAX_COMPONENT) {
         size_t n = 1;
         while (n < out.size() && ((unsigned char)out[n] & 0xC0) == 0x80) n++;

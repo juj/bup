@@ -28,7 +28,7 @@ bool make_dirs(const std::string& path, int mode = 0755);
 // Windows '\\' separators are accepted and "/a" gets the current drive.
 std::string normalize_path(const std::string& path);
 
-// normalize_path() plus the spelling the path has on disk (Windows ignores
+// normalize_path() plus the spelling the path has on disk (Windows and macOS ignore
 // case; silo paths should not depend on how the user typed a name).
 std::string user_path(const std::string& path);
 

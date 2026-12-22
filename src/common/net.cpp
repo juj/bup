@@ -92,10 +92,34 @@ static void set_nonblocking(int fd)
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
+#ifdef __APPLE__
+// No SOCK_CLOEXEC and accept4() here.
+static int new_socket(struct addrinfo* ai)
+{
+    int fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
+static int accept_socket(int listen_fd, struct sockaddr* sa, socklen_t* len)
+{
+    int fd = accept(listen_fd, sa, len);
+    if (fd < 0) return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    set_nonblocking(fd);
+    return fd;
+}
+#else
 static int new_socket(struct addrinfo* ai)
 {
     return socket(ai->ai_family, ai->ai_socktype | SOCK_CLOEXEC, ai->ai_protocol);
 }
+
+static int accept_socket(int listen_fd, struct sockaddr* sa, socklen_t* len)
+{
+    return accept4(listen_fd, sa, len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+}
+#endif
 
 static bool connect_pending() { return errno == EINPROGRESS; }
 
@@ -192,7 +216,7 @@ int tcp_accept(int listen_fd, std::string* peer)
     SetHandleInformation((HANDLE)(intptr_t)fd, HANDLE_FLAG_INHERIT, 0);
     set_nonblocking(fd);
 #else
-    int fd = accept4(listen_fd, (struct sockaddr*)&ss, &len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    int fd = accept_socket(listen_fd, (struct sockaddr*)&ss, &len);
     if (fd < 0) return -1;
 #endif
     tune_socket(fd);

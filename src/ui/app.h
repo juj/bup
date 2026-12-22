@@ -81,7 +81,7 @@ std::string trees_line(size_t n);
 
 // Login autostart and app launcher. Linux: ~/.config/autostart and
 // ~/.local/share/applications. Windows: the Startup and Programs folders of
-// the Start menu.
+// the Start menu. macOS: ~/Library/LaunchAgents and an app in ~/Applications.
 bool autostart_enabled();
 bool set_autostart(bool on, std::string* err);
 bool set_launcher(bool on, std::string* err);

@@ -1,6 +1,7 @@
 // Operating system layer: everything bup needs from the OS besides sockets.
 //
-// Implemented in os_posix.cpp (Linux) and os_win.cpp (Windows). All strings
+// Implemented in os_win.cpp for Windows, and in os_posix.cpp plus os_linux.cpp
+// or os_mac.cpp for the others. All strings
 // are UTF-8. Paths are absolute and use '/' on every platform; on Windows
 // they look like "C:/Users/john" or "//server/share/dir", and are translated
 // to "\\?\C:\Users\john" for the Win32 API, so long paths work.
@@ -29,14 +30,14 @@ enum FileKind : uint8_t {
     FK_FILE,
     FK_DIR,
     FK_SYMLINK,
-    FK_MOUNT,  // Windows junction or volume mount point (Linux: see os_mount_points)
+    FK_MOUNT,  // Windows junction or volume mount point (others: see os_mount_points)
     FK_OTHER,  // device, FIFO, socket, ...
 };
 
 struct FileInfo {
     FileKind kind = FK_OTHER;
     bool link_to_dir = false;  // FK_SYMLINK: a Windows directory symlink
-    bool cloud_only = false;   // Windows: reading would download the content (OneDrive etc.)
+    bool cloud_only = false;   // reading would download the content (OneDrive, iCloud Drive etc.); not on Linux
     uint64_t size = 0;
     int64_t mtime_ns = 0;
     int64_t btime_ns = 0;  // creation time, 0 if unknown
@@ -74,7 +75,8 @@ bool os_fsync(int fd);
 void os_close(int fd);
 // Makes the content of `files` durable, all of them on the file system that
 // holds `root`, like an fsync of each but cheaper for many files: Linux
-// syncs the file system once, Windows flushes the files in parallel.
+// syncs the file system once, macOS flushes the drive's cache once, Windows
+// flushes the files in parallel.
 // Files must not be open elsewhere for writing.
 bool os_sync_files(const std::string& root, const std::vector<std::string>& files);
 FILE* os_fopen(const std::string& path, const char* mode);  // binary mode
@@ -115,12 +117,13 @@ std::vector<std::string> os_mount_points();
 
 // ---- names -----------------------------------------------------------------------
 
-// Folds case where file names are case-insensitive (Windows); elsewhere
-// returns the string unchanged.
+// Folds case where file names are case-insensitive (Windows, macOS; there also
+// Unicode normalization). Returns the string unchanged on Linux.
 std::string os_fold_case(const std::string& s);
 // Orders names the way the file system identifies them (<0, 0, >0).
 int os_name_compare(const std::string& a, const std::string& b);
-// Spelling of an existing path on disk: true case, long names (Windows).
+// Spelling of an existing path on disk: true case (Windows,
+// macOS), long names (Windows).
 std::string os_true_path(const std::string& path);
 // For display and for configuration files: "C:/a/b" -> "C:\a\b" on Windows.
 std::string native_path(const std::string& path);

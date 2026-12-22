@@ -2,12 +2,15 @@
 
 Open work compared with [REQUIREMENTS.md](REQUIREMENTS.md), plus items to
 design or resolve in the future. As of 2026-12-21, bup, bups and bup_ui build
-and pass their tests on Linux (Ubuntu 24) and Windows 10.
+and pass their tests on Linux (Ubuntu 24) and Windows 10; as of 2026-12-22 also
+on macOS (Apple silicon).
 
 ## Missing or partial compared with the specification
 
-1. **macOS:** there is no client, silo or tray UI yet. The tray UI should be a
-   menu bar icon.
+1. **macOS:** the app is not signed with a developer certificate or notarized.
+   Every new build loses its privacy permissions, and the app cannot simply be
+   copied to other Macs. Intel Macs and case sensitive APFS volumes are not
+   tested. Extended attributes (Finder tags, resource forks) are not backed up.
 2. **SSH keys:** the specification mentions "passwords/SSH keys" in the config
    and in the config panel. Only password login is implemented.
 3. **Debian 13 GNOME:** this is the desktop the specification names, but only
@@ -17,7 +20,7 @@ and pass their tests on Linux (Ubuntu 24) and Windows 10.
    the user why.
 4. **Left-click on Linux:** the specification says left-click opens the config
    panel. On GNOME, the AppIndicator extension opens the menu on a click and
-   the panel on a double-click. Windows follows the specification.
+   the panel on a double-click. Windows and macOS follow the specification.
 5. **`bup backup --all`:** the specification says it backs up every tree under
    a `.bup` directory anywhere on the filesystem. The implementation backs up
    the roots registered in `~/.bup/config.json` instead. A `.bup` directory
@@ -97,7 +100,7 @@ and pass their tests on Linux (Ubuntu 24) and Windows 10.
 ## Operations
 
 23. **Running the silo as a service:** the README describes a systemd unit on
-    Linux and a Task Scheduler entry on Windows. A `bups install-service`
+    Linux, a Task Scheduler entry on Windows and a launch daemon on macOS. A `bups install-service`
     command would remove that manual setup.
 24. **Packaging and updates:** provide `.deb` and MSI or MSIX packages, sign the
     Windows binaries (especially the overlay DLL), and give clients and silos a

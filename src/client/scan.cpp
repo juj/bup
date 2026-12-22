@@ -140,8 +140,14 @@ bool scan_tree(const std::string& top_in, const RuleChain& chain_in, ScanResult*
     cx.top = top;
     cx.out = out;
     cx.cancel = cancel;
-    for (const std::string& m : os_mount_points())
-        if (m != top) cx.mounts.insert(m);
+    // Mount points are real paths, but `top` may lead through a symlink
+    // (on macOS, /tmp is one).
+    std::string real_top;
+    if (!os_realpath(top, &real_top)) real_top = top;
+    for (const std::string& m : os_mount_points()) {
+        if (m == real_top || !path_is_within(m, real_top)) continue;
+        cx.mounts.insert(path_join(top, path_below(m, real_top)));
+    }
     out->top = top;
     RuleChain chain = chain_in;
     scan_dir(&cx, top, chain, fi.mtime_ns);

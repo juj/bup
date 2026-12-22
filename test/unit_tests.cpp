@@ -246,6 +246,89 @@ TEST(store_ignores_case_on_windows)
 }
 #endif
 
+#ifdef __APPLE__
+#define E_ACUTE "\xC3\xA9"         // one character
+#define E_ACUTE_UPPER "\xC3\x89"
+#define E_COMBINING "e\xCC\x81"  // "e" and an accent
+
+TEST(mac_names)
+{
+    CHECK(path_equal("/Users/Caf" E_ACUTE, "/users/CAF" E_ACUTE_UPPER));
+    CHECK(path_equal("/caf" E_ACUTE, "/caf" E_COMBINING));
+    CHECK(!path_equal("/cafe", "/caf" E_ACUTE));
+    CHECK(path_equal("/stra\xC3\x9F" "e", "/STRASSE"));  // as APFS does
+    CHECK_EQ(os_name_compare("abc", "ABC"), 0);
+    // An order must be the same however the names are written.
+    CHECK(os_name_compare(E_ACUTE, "f") < 0 && os_name_compare(E_COMBINING, "f") < 0);
+    CHECK(os_name_compare("e", E_ACUTE) < 0 && os_name_compare("e", E_COMBINING) < 0);
+    CHECK(os_name_compare("bad\xFF", "bad") > 0);  // not UTF-8
+    // Limited to 255 UTF-16 units, not bytes.
+    std::string euro200;
+    for (int i = 0; i < 200; i++) euro200 += "\xE2\x82\xAC";
+    CHECK_STR(escape_component(euro200), euro200);
+    CHECK_STR(escape_component(euro200 + euro200), "");
+    CHECK_STR(fit_component(euro200 + std::string(100, 'x')), euro200.substr(0, 155 * 3) + std::string(100, 'x'));
+    TempDir t;
+    std::string dir = t.path + "/" + fit_component(euro200 + std::string(100, 'x'));
+    CHECK(os_mkdir(dir, 0755));
+    CHECK_STR(path_basename(user_path(dir)), path_basename(dir));
+}
+
+TEST(mac_true_path_keeps_symlinks)
+{
+    TempDir t;
+    CHECK(make_dirs(t.path + "/Real/Sub") && os_symlink("Real", t.path + "/Link", true));
+    CHECK_STR(user_path(t.path + "/real/SUB"), os_true_path(t.path) + "/Real/Sub");
+    CHECK_STR(user_path(t.path + "/LINK/sub"), os_true_path(t.path) + "/Link/Sub");
+    CHECK_STR(user_path(t.path + "/real/Missing/X"), os_true_path(t.path) + "/Real/Missing/X");
+}
+
+TEST(mac_file_times)
+{
+    TempDir t;
+    std::string f = t.path + "/f";
+    CHECK(write_file_atomic(f, "x", 0444));
+    FileInfo fi;
+    // Also a creation time after the modification time (a copied file).
+    for (int64_t btime : {1100000000123456789LL, 1500000000987654321LL}) {
+        CHECK(os_set_times(f, 1300000000000000007LL, btime));
+        CHECK(os_stat(f, false, &fi));
+        CHECK_EQ(fi.mtime_ns, 1300000000000000007LL);
+        CHECK_EQ(fi.btime_ns, btime);
+    }
+}
+
+TEST(store_ignores_case_on_mac)
+{
+    TempDir t;
+    SiloStore s;
+    std::string err;
+    CHECK(store_open(&s, t.path, &err));
+    CHECK(!s.case_sensitive);
+    DirListMsg m;
+    m.dir = "/Data";
+    WireEntry e;
+    e.name = "Caf" E_ACUTE;
+    e.mtime_ns = 5;
+    m.entries.push_back(e);
+    e.name = "CAF" E_COMBINING;
+    m.entries.push_back(e);
+    DirResultMsg r;
+    store_dir_list(&s, "MAC/Data", m, &r);
+    CHECK(r.actions[0] == ACT_NEED_UPLOAD && r.actions[1] == ACT_REJECTED);
+    int fd;
+    std::string tmp = store_new_tmp(&s, &fd);
+    os_close(fd);
+    uint8_t a;
+    CHECK(store_commit_upload(&s, "MAC/Data", m.entries[0].name, tmp, 0, sha256_bytes("", 0), 5, 0, &a, &err));
+    m.entries.erase(m.entries.begin());
+    store_dir_list(&s, "MAC/DATA", m, &r);
+    CHECK(r.actions[0] == ACT_UNCHANGED);
+    CHECK_EQ(r.archived, 0u);
+    store_close(&s);
+}
+#endif
+
 TEST(escaping)
 {
     CHECK_STR(escape_component("a/b"), "a_b");

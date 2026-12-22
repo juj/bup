@@ -32,6 +32,7 @@ SILO = None
 PROTOCOL_VERSION = 4
 BIG_SMALL_LIMIT = 64 * 1024  # BUP_SMALL_FILE_MAX: smaller files are never asked for by hash
 WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
 MAGIC = 0x42555031
 
 
@@ -295,7 +296,8 @@ def parse_error(payload):
 
 class BupTestCase(unittest.TestCase):
     def setUp(self):
-        self.base = tempfile.mkdtemp(prefix="bup_it_", dir=os.environ.get("TMPDIR"))
+        # Resolved: on macOS the temp directory is behind a symlink.
+        self.base = os.path.realpath(tempfile.mkdtemp(prefix="bup_it_", dir=os.environ.get("TMPDIR")))
         self.silos = []
         self.data = os.path.join(self.base, "data")
         os.makedirs(self.data)
@@ -780,6 +782,44 @@ class TestFileTypes(BupTestCase):
         self.assertEqual(p.returncode, 1, p.stdout)
         self.assertRegex(p.stdout, "FAILED .*locked.txt")
         self.assertEqual(read(os.path.join(dst, "new.txt")), b"new")
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_mac_metadata_and_case(self):
+        silo, client = self.setup_tree()
+        src = os.path.join(self.data, "Caf\u00e9.txt")
+        write(src, "doc", mtime=1500000000)  # moves the creation time back too
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(os.stat(os.path.join(dst, "Caf\u00e9.txt")).st_birthtime, os.stat(src).st_birthtime)
+        # However the directory is spelled, it is the same tree on the silo.
+        out = client.bup("backup", self.data.upper()).stdout
+        self.assertIn("0 uploaded", out)
+        self.assertIn("0 archived", out)
+        self.assertIn("1 unchanged", out)
+        # Rules ignore case and how accents are stored, like the file system.
+        client.bup("ignore", "CAFE\u0301.*", cwd=self.data)
+        self.assertIn("1 archived", client.bup("backup", cwd=self.data).stdout)
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_mac_mounted_volume_not_followed(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "a.txt"), "a")
+        mnt = os.path.join(self.data, "mnt")
+        os.makedirs(mnt)
+        image = os.path.join(self.base, "volume.dmg")
+        run(["hdiutil", "create", "-size", "10m", "-fs", "HFS+", "-volname", "bup_test", image])
+        run(["hdiutil", "attach", image, "-mountpoint", mnt, "-nobrowse"])
+        try:
+            write(os.path.join(mnt, "on_volume.txt"), "v")
+            # Also when the tree is reached through a symlink.
+            link = os.path.join(self.base, "link")
+            os.symlink(self.base, link)
+            for path in (self.data, os.path.join(link, "data")):
+                out = client.bup("backup", path).stdout
+                self.assertIn("not following mount point", out)
+                self.assertFalse(os.path.exists(silo.path("JOHN", path, "mnt", "on_volume.txt")))
+        finally:
+            run(["hdiutil", "detach", "-force", mnt])
 
     @unittest.skipIf(WINDOWS, "FIFOs and Unix sockets")
     def test_special_files_skipped(self):

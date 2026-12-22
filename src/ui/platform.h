@@ -1,5 +1,6 @@
 // The little that the shared daemon logic (app.cpp) needs from the UI
-// toolkit's event loop. Implemented in gtk/main.cpp and win/main.cpp.
+// toolkit's event loop. Implemented in gtk/main.cpp, win/main.cpp and
+// mac/main.mm.
 #pragma once
 
 #include <functional>

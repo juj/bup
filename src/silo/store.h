@@ -59,7 +59,7 @@
 #include <vector>
 
 // File names and root-relative paths compare the way the silo's file system
-// compares them: on Windows "Foo.txt" and "foo.txt" are one entry.
+// compares them: on Windows and macOS "Foo.txt" and "foo.txt" are one entry.
 struct NameLess {
     bool operator()(const std::string& a, const std::string& b) const { return os_name_compare(a, b) < 0; }
 };

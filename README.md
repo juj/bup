@@ -5,16 +5,14 @@ one or more **silos** (machines running `bups`). Silos keep every version
 of every file as plain, read-only files that you can browse without bup.
 See [REQUIREMENTS.md](REQUIREMENTS.md) for the full specification.
 
-This repository contains, for Linux and Windows 10 or newer:
+This repository contains, for Linux, Windows 10 or newer, and macOS:
 
 | Program | Role |
 |---------|------|
 | `bups`  | silo server daemon plus administration commands |
 | `bup`   | command line client: choose what to back up, run backups, show status |
-| `bup_ui` | backup daemon with a tray icon and a settings window (GTK 3 / Win32) |
+| `bup_ui` | backup daemon with a tray icon and a settings window (GTK 3 / Win32 / Cocoa) |
 | `bup_overlay.dll` | Windows only: shows the backup state on file icons in Explorer |
-
-macOS support is not implemented yet.
 
 ## Building
 
@@ -48,6 +46,21 @@ The first run downloads [vcpkg](https://github.com/microsoft/vcpkg) into
 `VCPKG_ROOT` to use an existing vcpkg). Everything is linked statically: the
 programs in `build\` run on their own, without DLLs. The tests create
 symlinks, which needs Developer Mode.
+
+### macOS
+
+Requirements: the Xcode command line tools (`xcode-select --install`), CMake,
+and Python 3 for the tests.
+
+```sh
+tools/build_macos.sh           # -> build/bup, build/bups, build/bup_ui
+cd build && ctest -j4 --output-on-failure
+```
+
+Like on Windows, the first run downloads vcpkg into `build-vcpkg/` and builds
+OpenSSL and nlohmann-json with it, linked statically. With Homebrew, this works
+too: `brew install cmake ninja openssl@3 nlohmann-json`, then the two commands
+from the Linux section.
 
 ## Quick start
 
@@ -110,6 +123,41 @@ The commands are the same. Differences to know about:
 * Files that another program has open for exclusive access cannot be read.
   They are reported as failed, and the next backup tries them again.
 
+### On macOS
+
+* **Names:** upper and lower case are the same, and so are the two ways to
+  store an accented character, as on APFS. A Mac client can back up to any
+  silo; a Linux client cannot use a silo on a Mac. This also applies to
+  volumes formatted as case sensitive.
+* **Privacy permissions:** macOS asks before a program reads Desktop,
+  Documents, Downloads or external volumes, and silently refuses folders such as
+  Mail and Photos. Allow *bup backup* under System Settings > Privacy &
+  Security > Full Disk Access, or your terminal program when you use `bup`
+  there. Folders that cannot be read are reported as skipped.
+* **Local network:** macOS also asks whether *bup backup* may find devices on
+  the local network. Without that permission, silos at home cannot be reached
+  ("No route to host").
+* **Not backed up:** files that exist only in iCloud Drive (reading would
+  download them), and extended attributes such as Finder tags and resource
+  forks. `bup ignore --global .DS_Store` leaves out the Finder's view settings.
+* **Silo:** uses APFS clones, so identical files share their space. APFS has no
+  compression that applies to a whole folder. To run the silo at startup, create
+  `/Library/LaunchDaemons/bups.plist` and load it with
+  `sudo launchctl bootstrap system /Library/LaunchDaemons/bups.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>bups</string>
+  <key>UserName</key><string>john</string>
+  <key>EnvironmentVariables</key><dict><key>HOME</key><string>/Users/john</string></dict>
+  <key>ProgramArguments</key><array><string>/usr/local/bin/bups</string><string>serve</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+```
+
 `bup backup` lists only the files it uploads, deduplicates or archives; add
 `--verbose` to also list unchanged files. With `--verbose`, either program also
 writes a debug log to `~/.bup/debug_bup.log`
@@ -139,7 +187,8 @@ start it at login. `--uninstall` removes both.
 * **Schedule:** the default is a backup every 24 hours. A due backup waits
   until the session has been idle for 30 minutes. On Linux this is measured
   with GNOME Mutter's IdleMonitor, falling back to
-  `org.freedesktop.ScreenSaver`; on Windows with `GetLastInputInfo`. If
+  `org.freedesktop.ScreenSaver`; on Windows with `GetLastInputInfo`,
+  on macOS with `CGEventSource`. If
   the user never steps away, the backup runs anyway once it is a full
   interval late. After a failure, bup retries after `retry_minutes` (60).
   The settings live under `"schedule"` in `~/.bup/config.json`.
@@ -164,6 +213,14 @@ opens the window.
 a right click the menu. Windows hides new icons behind the `^` arrow at first;
 drag the icon onto the taskbar to keep it visible. `--install` creates
 shortcuts in the Start menu and its Startup folder.
+
+**Desktop integration on macOS:** the icon is in the menu bar. A left click
+opens the window, a right click (or Control-click) the menu. `--install` copies
+the program to `~/Applications/bup backup.app` and creates a launch agent in
+`~/Library/LaunchAgents`; install again after building a new version. The app is
+not signed with a developer certificate, so macOS then asks for the privacy
+permissions again. bup keeps the Mac awake during a backup but does not wake it
+for one: choose an idle time shorter than the one after which the Mac sleeps.
 
 ## Icon overlays in Explorer (Windows)
 
@@ -206,8 +263,8 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   config. A trailing `/` matches directories only. `**` spans
   directories. `!pattern` negates.
 * A file is backed up when an include pattern selects it, or one of its
-  parent directories, and it is not ignored. On Windows, upper and lower case
-  are the same.
+  parent directories, and it is not ignored. On Windows and macOS, upper
+  and lower case are the same.
 * Ignore lists are evaluated from `global_ignore` in `~/.bup/config.json`,
   then from the outermost tree to the innermost; the last match wins. A
   nested config can therefore override a global ignore with `!*.pdb`.
@@ -217,8 +274,8 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   targets are rewritten as relative ones. Symlinks to files outside the
   tree are deep-copied. Directory symlinks and mount points (on Windows also
   junctions) are not followed.
-* On Windows, files that exist only in the cloud (OneDrive "online-only") are
-  skipped, since reading them would download them.
+* On Windows and macOS, files that exist only in the cloud (OneDrive
+  "online-only", iCloud Drive) are skipped, since reading them would download them.
 
 ## What a silo looks like
 
@@ -238,7 +295,7 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
   then frees content that no backup file references any more.
 * Identical content is stored once, across all files and all clients. The
   content store `.bups/objects/` holds one copy per SHA-256. Each backup
-  file is placed as a reflink (btrfs/xfs), a hardlink, or a full copy as a
+  file is placed as a reflink (btrfs/xfs/APFS), a hardlink, or a full copy as a
   last resort. On btrfs, the silo also turns on transparent compression for
   its root.
 * On Windows, `C:\Users\john\foo.txt` is stored as
@@ -285,8 +342,9 @@ than per byte:
 * **Group commit:** the silo confirms an upload only once its content is
   safely on disk. Instead of an fsync per file, it writes uploads to temp
   files and a commit thread syncs them in batches: up to 1024 files or 64 MB,
-  or every 200 ms. On Linux one `syncfs()` covers a batch; Windows flushes
-  the batch's files in parallel. Only then are they moved into the content
+  or every 200 ms. On Linux one `syncfs()` covers a batch; macOS
+  flushes the drive's cache once per batch (`F_FULLFSYNC`); Windows flushes the
+  batch's files in parallel. Only then are they moved into the content
   store and the backup tree, so a crash can never leave a stored file whose
   content did not reach the disk. The silo confirms a whole batch in one
   `UPLOAD_RESULTS` message.
@@ -306,8 +364,8 @@ On one machine with an ext4 disk, the first backup of 20,000 files of
   modification time. A deleted directory is named by the time its deletion
   was detected.
 * **Creation time:** Linux cannot set a file's creation time, so the silo
-  records it in its index rather than on disk; on Windows it is set on the
-  stored file as well. Modification times are set
+  records it in its index rather than on disk; on Windows and macOS it
+  is set on the stored file as well. Modification times are set
   on disk, including directory mtimes, which are applied on `SYNC`, at the end of
   each tree.
 * **Shared hardlinks:** hardlinked duplicates share one inode, so they show
@@ -347,6 +405,9 @@ On one machine with an ext4 disk, the first backup of 20,000 files of
 * `test/ui_test_win.py` does the same on Windows. It runs `bup_ui` on a
   separate, invisible desktop with a fake taskbar, and also drives the
   settings window: silos, rules, schedule, message boxes and screenshots.
+* `test/ui_test_mac.py` does the same on macOS, in the real login session, so
+  icons and windows appear for a moment. It loads a small library
+  (`ui_probe_mac.mm`) into `bup_ui` that presses its buttons and reads its texts.
 * `test/overlay_test.py` checks the overlay DLL against real backups, through
   its COM interface and by asking the Windows shell which overlay it would
   draw. It needs no administrator rights.

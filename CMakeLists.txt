@@ -18,6 +18,25 @@ if(CMAKE_HOST_WIN32)
   endif()
 endif()
 
+if(CMAKE_HOST_APPLE)
+  # OpenSSL and nlohmann-json come from the vcpkg that tools/build_macos.sh
+  # installs into build-vcpkg/, or else from Homebrew.
+  if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+    foreach(dir "$ENV{VCPKG_ROOT}" "${CMAKE_CURRENT_SOURCE_DIR}/build-vcpkg")
+      if(dir AND EXISTS "${dir}/scripts/buildsystems/vcpkg.cmake")
+        set(CMAKE_TOOLCHAIN_FILE "${dir}/scripts/buildsystems/vcpkg.cmake" CACHE FILEPATH "")
+      endif()
+    endforeach()
+  endif()
+  if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND NOT DEFINED OPENSSL_ROOT_DIR)
+    foreach(dir /opt/homebrew/opt/openssl@3 /usr/local/opt/openssl@3)
+      if(EXISTS "${dir}/include/openssl/ssl.h")
+        set(OPENSSL_ROOT_DIR "${dir}" CACHE PATH "")
+      endif()
+    endforeach()
+  endif()
+endif()
+
 # Before project(), which would default to Debug on Windows.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "")
@@ -29,8 +48,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WIN32)
-  message(FATAL_ERROR "bup currently supports Linux and Windows only")
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT WIN32 AND NOT APPLE)
+  message(FATAL_ERROR "bup supports Linux, macOS and Windows only")
+endif()
+if(APPLE)
+  enable_language(OBJCXX)
+  set(CMAKE_OBJCXX_STANDARD 17)
+  set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+  set(CMAKE_OBJCXX_EXTENSIONS OFF)
 endif()
 
 find_package(OpenSSL 3.0 REQUIRED)
@@ -59,8 +84,11 @@ add_library(bup_common STATIC
 if(WIN32)
   target_sources(bup_common PRIVATE src/common/os_win.cpp)
   target_link_libraries(bup_common PUBLIC ws2_32 shell32 ole32 advapi32)
+elseif(APPLE)
+  target_sources(bup_common PRIVATE src/common/os_posix.cpp src/common/os_mac.cpp)
+  target_link_libraries(bup_common PUBLIC "-framework CoreFoundation" "-framework SystemConfiguration")
 else()
-  target_sources(bup_common PRIVATE src/common/os_posix.cpp)
+  target_sources(bup_common PRIVATE src/common/os_posix.cpp src/common/os_linux.cpp)
 endif()
 target_include_directories(bup_common PUBLIC src)
 target_compile_definitions(bup_common PUBLIC BUP_VERSION_STRING="${PROJECT_VERSION}")
@@ -117,6 +145,23 @@ if(WIN32)
     src/overlay/overlay.rc
   )
   target_link_libraries(bup_overlay PRIVATE bup_client_lib shlwapi)
+elseif(APPLE)
+  # The Info.plist is embedded into the program; `bup_ui --install` builds the
+  # application bundle from it.
+  configure_file(src/ui/mac/Info.plist.in ${CMAKE_CURRENT_BINARY_DIR}/Info.plist @ONLY)
+  set(BUP_UI_MAC_SOURCES
+    src/ui/app.cpp
+    src/ui/mac/main.mm
+    src/ui/mac/panel.mm
+    src/ui/mac/tray.mm
+    src/ui/mac/idle.cpp
+    src/ui/mac/desktop.mm
+  )
+  add_executable(bup_ui ${BUP_UI_MAC_SOURCES})
+  set_source_files_properties(${BUP_UI_MAC_SOURCES} PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+  target_link_libraries(bup_ui PRIVATE bup_ui_core "-framework AppKit")
+  target_link_options(bup_ui PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_BINARY_DIR}/Info.plist")
+  set_target_properties(bup_ui PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Info.plist)
 else()
   # GTK 3. Optional: skipped when missing.
   find_package(PkgConfig)
@@ -164,6 +209,19 @@ if(BUILD_TESTING)
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/overlay_test.py
                 --probe $<TARGET_FILE:bup_overlay_probe> --dll $<TARGET_FILE:bup_overlay>
                 --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
+    elseif(APPLE)
+      # Loaded into bup_ui by the test, to press its buttons and read its texts.
+      add_library(bup_ui_probe SHARED test/ui_probe_mac.mm)
+      target_compile_options(bup_ui_probe PRIVATE -fobjc-arc)
+      target_link_libraries(bup_ui_probe PRIVATE "-framework AppKit")
+      foreach(suite TestTray TestWindow)
+        add_test(NAME ui_${suite}
+          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test_mac.py
+                  --ui $<TARGET_FILE:bup_ui> --probe $<TARGET_FILE:bup_ui_probe>
+                  --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups> ${suite})
+        # A window that opens takes the focus, which closes the other's menu.
+        set_tests_properties(ui_${suite} PROPERTIES RESOURCE_LOCK screen)
+      endforeach()
     elseif(TARGET bup_ui)
       add_test(NAME ui_tests
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test.py
