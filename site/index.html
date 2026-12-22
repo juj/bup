@@ -26,7 +26,8 @@
 :root[data-page="5"]{--a:#0d1838;--b:#33488a;--h1:#2d4a58;--h2:#172f3c;--ink:#fff;--sx:94%;--sy:120%}
 :root[data-page="6"]{--a:#a9e0d6;--b:#fff2cc;--h1:#8cbb62;--h2:#4f8a48;--sx:80%;--sy:20%}
 :root[data-page="7"]{--a:#b9a5ee;--b:#ffe1e6;--h1:#86ad72;--h2:#4d7f55;--sx:86%;--sy:16%}
-:root[data-page="8"]{--a:#86cdf2;--b:#f3fbff;--sx:52%;--sy:15%}
+:root[data-page="8"]{--a:#f58c98;--b:#ffe6c9;--h1:#9aa860;--h2:#5d7a42;--sx:88%;--sy:18%}
+:root[data-page="9"]{--a:#86cdf2;--b:#f3fbff;--sx:52%;--sy:15%}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;color:var(--ink);background:var(--a);font:18px/1.55 system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
 a{color:inherit;text-underline-offset:.2em}
@@ -51,7 +52,7 @@ a{color:inherit;text-underline-offset:.2em}
 [data-page="5"] #cam,[data-page="6"] #cam,[data-page="7"] #cam{transform:translate(130px,0)}
 /* .p24 = shown on pages 2 and 4, and so on */
 .on{opacity:0;transition:opacity .5s}
-[data-page="1"] .p1,[data-page="2"] .p2,[data-page="3"] .p3,[data-page="4"] .p4,[data-page="5"] .p5,[data-page="6"] .p6,[data-page="7"] .p7,[data-page="8"] .p8{opacity:1;transition-delay:.35s}
+[data-page="1"] .p1,[data-page="2"] .p2,[data-page="3"] .p3,[data-page="4"] .p4,[data-page="5"] .p5,[data-page="6"] .p6,[data-page="7"] .p7,[data-page="8"] .p8,[data-page="9"] .p9{opacity:1;transition-delay:.35s}
 .sheet{offset-path:path("M150 440C190 130 400 70 430 190");offset-rotate:0deg;offset-distance:var(--d)}
 .wire{fill:none;stroke:#fff;stroke-width:6;stroke-linecap:round;stroke-dasharray:2 18}
 
@@ -96,12 +97,12 @@ footer span{margin-right:auto}
   #scene{right:4vw;left:4vw;bottom:5svh;width:auto;height:33svh;margin:auto}
   h1{font-size:42px}h2{font-size:33px}
   /* The commands need the room: no picture here. */
-  [data-page="8"] #scene,[data-page="8"] .hill,[data-page="8"] #sun{opacity:0}
+  [data-page="9"] #scene,[data-page="9"] .hill,[data-page="9"] #sun{opacity:0}
   /* Pages can be taller than the screen: the header must not cover their text. */
   header{position:absolute}
   nav{right:2px}
   #sun{width:70px;height:70px;margin:-35px}
-  :root[data-page="3"],:root[data-page="6"],:root[data-page="7"]{--sx:84%;--sy:60%}
+  :root[data-page="3"],:root[data-page="6"],:root[data-page="7"],:root[data-page="8"]{--sx:84%;--sy:60%}
   :root[data-page="4"]{--sy:62%}
   #stars{left:0;top:42%;width:100%;height:24%}
   [data-page="3"] #cam{transform:translate(-200px,-120px) scale(1.25)}
@@ -159,21 +160,21 @@ footer span{margin-right:auto}
         <use href="#silo" x="905" y="250" width="140" height="294"/>
       </g>
       <use href="#silo" x="330" y="150" width="200" height="420"/>
-      <use class="on p1 p2 p5 p6 p8" href="#tick" x="394" y="290" width="72" height="72"/>
+      <use class="on p1 p2 p5 p6 p8 p9" href="#tick" x="394" y="290" width="72" height="72"/>
       <use class="on p7" href="#alert" x="394" y="290" width="72" height="72"/>
       <g class="on p3">
         <rect x="364" y="266" width="132" height="262" rx="16" fill="#51656f"/>
         <rect x="370" y="272" width="120" height="250" rx="12" fill="#2b3a42"/>
         <g id="heap" clip-path="url(#hatch)"></g>
       </g>
-      <g class="on p1 p2 p4 p8">
+      <g class="on p1 p2 p4 p8 p9">
         <ellipse cx="160" cy="566" rx="120" ry="11" fill="#0003"/>
         <path d="M80 500H226V566H80Z" fill="#c98f4e"/><path d="M190 500h36v66h-36Z" fill="#a06a32"/><path d="M80 522H226M80 545H226" stroke="#8a5a2a" stroke-width="3"/>
         <rect x="88" y="396" width="130" height="90" rx="8" fill="#26343b"/><rect x="96" y="404" width="114" height="74" rx="3" fill="#8fd3f4"/>
         <use href="#folder" x="106" y="414" width="34" height="28"/><use href="#folder" x="152" y="414" width="34" height="28"/><use href="#folder" x="106" y="446" width="34" height="28"/>
         <path d="M70 488H236L226 502H80Z" fill="#dfe6ea"/>
       </g>
-      <g class="on p1 p2 p8">
+      <g class="on p1 p2 p9">
         <g class="sheet" style="--d:5%;--t:0s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
         <g class="sheet" style="--d:28%;--t:-.6s"><use href="#folder" x="-19" y="-16" width="38" height="32"/></g>
         <g class="sheet" style="--d:52%;--t:-1.2s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
@@ -195,6 +196,17 @@ footer span{margin-right:auto}
       <path d="M2 130a14 14 0 0 1 14-14H440a14 14 0 0 1 14 14v36H2Z" fill="#dbe6ea"/>
       <text x="20" y="149" class="mono">JOHN/home/john/projects</text>
       <g id="files"></g>
+    </g>
+
+    <g class="on p8" text-anchor="middle">
+      <path d="M155 380V232" fill="none" stroke="#fff" stroke-width="6" stroke-linecap="round" stroke-dasharray="2 18"/>
+      <path class="wire" d="M240 440C280 400 310 400 350 420"/>
+      <path d="M62 222a52 52 0 0 1-4-104 74 74 0 0 1 138-34 60 60 0 0 1 86 50 45 45 0 0 1-8 88Z" fill="#59656f"/>
+      <path d="M62 222a52 52 0 0 1-50-66q22 34 70 34H318a45 45 0 0 1-44 32Z" fill="#434e57"/>
+      <path d="M144 100v-12a17 17 0 0 1 34 0v12" fill="none" stroke="#e6ecef" stroke-width="7"/><rect x="134" y="98" width="54" height="42" rx="7" fill="#e6ecef"/><circle cx="161" cy="116" r="5" fill="#434e57"/><path d="M161 116v12" stroke="#434e57" stroke-width="5" stroke-linecap="round"/>
+      <text x="163" y="174" style="fill:#fff">Third party cloud</text>
+      <circle cx="155" cy="306" r="27" fill="#fff"/><circle cx="155" cy="306" r="23" fill="#cc2b2b"/><path d="M146 297l18 18M164 297l-18 18" stroke="#fff" stroke-width="6" stroke-linecap="round"/>
+      <rect x="352" y="90" width="156" height="44" rx="8" fill="#fff"/><text x="430" y="120" style="font-size:25px">Your server</text>
     </g>
 
     <g class="on p7">
@@ -225,6 +237,7 @@ footer span{margin-right:auto}
   <a href="#versions-kept" aria-label="Recover files" title="Recover files"><i></i></a>
   <a href="#plain-files" aria-label="Plain files" title="Plain files"><i></i></a>
   <a href="#status-visible" aria-label="Visible status" title="Visible status"><i></i></a>
+  <a href="#own-server" aria-label="Your own server" title="Your own server"><i></i></a>
   <a href="#get-started" aria-label="Get started" title="Get started"><i></i></a>
 </nav>
 
@@ -269,6 +282,12 @@ footer span{margin-right:auto}
   <h2>Backup status should be trivially verifiable.</h2>
   <p class="why"><span>💣</span><span>A major common problem with automated backups (like rsync scripts) is detecting when the backup automation runs into problems and is no longer working.</span></p>
   <p class="why"><span>💡</span><span>Bup implements a UI system tray interface for Windows, Linux and macOS systems to let the user observe at a glance when backups are not succeeding. On Windows, file icon overlays display per-file backup status so that omitted backups will be hard to miss.</span></p>
+</section>
+
+<section id="own-server">
+  <h2>Skip third party clouds.</h2>
+  <p class="why"><span>💣</span><span>Commercial backup software may be built on closed source cloud storage solutions, by companies who neither guarantee that your data stays safe nor accept financial liability if it is lost or compromised.</span></p>
+  <p class="why"><span>💡</span><span>Bup is fully free and open source. It is built with the private server use case in mind, catering to power users and network admins who want to set up their own servers.</span></p>
 </section>
 
 <section id="get-started">
