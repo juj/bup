@@ -25,7 +25,8 @@
 :root[data-page="4"]{--a:#ff9a62;--b:#ffdc9c;--h1:#99904a;--h2:#5f6a35;--sx:88%;--sy:48%}
 :root[data-page="5"]{--a:#0d1838;--b:#33488a;--h1:#2d4a58;--h2:#172f3c;--ink:#fff;--sx:94%;--sy:120%}
 :root[data-page="6"]{--a:#a9e0d6;--b:#fff2cc;--h1:#8cbb62;--h2:#4f8a48;--sx:80%;--sy:20%}
-:root[data-page="7"]{--a:#86cdf2;--b:#f3fbff;--sx:52%;--sy:15%}
+:root[data-page="7"]{--a:#b9a5ee;--b:#ffe1e6;--h1:#86ad72;--h2:#4d7f55;--sx:86%;--sy:16%}
+:root[data-page="8"]{--a:#86cdf2;--b:#f3fbff;--sx:52%;--sy:15%}
 *{box-sizing:border-box;min-width:0}
 body{margin:0;color:var(--ink);background:var(--a);font:18px/1.55 system-ui,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;overflow-x:clip}
 a{color:inherit;text-underline-offset:.2em}
@@ -47,10 +48,10 @@ a{color:inherit;text-underline-offset:.2em}
 #cam{transition:transform 1.1s cubic-bezier(.5,0,.2,1)}
 [data-page="3"] #cam{transform:translate(-285px,-215px) scale(1.5)}
 [data-page="4"] #cam{transform:translate(-22px,157px) scale(.72)}
-[data-page="5"] #cam,[data-page="6"] #cam{transform:translate(130px,0)}
+[data-page="5"] #cam,[data-page="6"] #cam,[data-page="7"] #cam{transform:translate(130px,0)}
 /* .p24 = shown on pages 2 and 4, and so on */
 .on{opacity:0;transition:opacity .5s}
-[data-page="1"] .p1,[data-page="2"] .p2,[data-page="3"] .p3,[data-page="4"] .p4,[data-page="5"] .p5,[data-page="6"] .p6,[data-page="7"] .p7{opacity:1;transition-delay:.35s}
+[data-page="1"] .p1,[data-page="2"] .p2,[data-page="3"] .p3,[data-page="4"] .p4,[data-page="5"] .p5,[data-page="6"] .p6,[data-page="7"] .p7,[data-page="8"] .p8{opacity:1;transition-delay:.35s}
 .sheet{offset-path:path("M150 440C190 130 400 70 430 190");offset-rotate:0deg;offset-distance:var(--d)}
 .wire{fill:none;stroke:#fff;stroke-width:6;stroke-linecap:round;stroke-dasharray:2 18}
 
@@ -95,12 +96,12 @@ footer span{margin-right:auto}
   #scene{right:4vw;left:4vw;bottom:5svh;width:auto;height:33svh;margin:auto}
   h1{font-size:42px}h2{font-size:33px}
   /* The commands need the room: no picture here. */
-  [data-page="7"] #scene,[data-page="7"] .hill,[data-page="7"] #sun{opacity:0}
+  [data-page="8"] #scene,[data-page="8"] .hill,[data-page="8"] #sun{opacity:0}
   /* Pages can be taller than the screen: the header must not cover their text. */
   header{position:absolute}
   nav{right:2px}
   #sun{width:70px;height:70px;margin:-35px}
-  :root[data-page="3"],:root[data-page="6"]{--sx:84%;--sy:60%}
+  :root[data-page="3"],:root[data-page="6"],:root[data-page="7"]{--sx:84%;--sy:60%}
   :root[data-page="4"]{--sy:62%}
   #stars{left:0;top:42%;width:100%;height:24%}
   [data-page="3"] #cam{transform:translate(-200px,-120px) scale(1.25)}
@@ -147,6 +148,7 @@ footer span{margin-right:auto}
       <symbol id="tick" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="#fff"/><circle cx="8" cy="8" r="6.7" fill="#2e8f3d"/><path d="M4.6 8.4 7 10.8l4.4-5.2" fill="none" stroke="#fff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
       <symbol id="folder" viewBox="0 0 34 28"><path d="M1 5a3 3 0 0 1 3-3h9l4 4h13a3 3 0 0 1 3 3v15a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3Z" fill="#e9a21b"/><path d="M1 11h32v13a3 3 0 0 1-3 3H4a3 3 0 0 1-3-3Z" fill="#ffc64a"/></symbol>
       <symbol id="page" viewBox="0 0 34 40"><path d="M3 2h19l9 9v27H3Z" fill="#fff" stroke="#51656f" stroke-width="2"/><path d="M22 2v9h9Z" fill="#b9c8cf"/><path d="M9 18h16M9 24h16M9 30h10" stroke="#8fa3ad" stroke-width="2.5"/></symbol>
+      <symbol id="alert" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7.5" fill="#fff"/><circle cx="8" cy="8" r="6.7" fill="#cc2b2b"/><path d="M8 4v4.6M8 11.6v.1" stroke="#fff" stroke-width="2.1" stroke-linecap="round"/></symbol>
       <clipPath id="hatch"><rect x="370" y="272" width="120" height="250" rx="12"/></clipPath>
     </defs>
 
@@ -157,20 +159,21 @@ footer span{margin-right:auto}
         <use href="#silo" x="905" y="250" width="140" height="294"/>
       </g>
       <use href="#silo" x="330" y="150" width="200" height="420"/>
-      <use class="on p1 p2 p5 p6 p7" href="#tick" x="394" y="290" width="72" height="72"/>
+      <use class="on p1 p2 p5 p6 p8" href="#tick" x="394" y="290" width="72" height="72"/>
+      <use class="on p7" href="#alert" x="394" y="290" width="72" height="72"/>
       <g class="on p3">
         <rect x="364" y="266" width="132" height="262" rx="16" fill="#51656f"/>
         <rect x="370" y="272" width="120" height="250" rx="12" fill="#2b3a42"/>
         <g id="heap" clip-path="url(#hatch)"></g>
       </g>
-      <g class="on p1 p2 p4 p7">
+      <g class="on p1 p2 p4 p8">
         <ellipse cx="160" cy="566" rx="120" ry="11" fill="#0003"/>
         <path d="M80 500H226V566H80Z" fill="#c98f4e"/><path d="M190 500h36v66h-36Z" fill="#a06a32"/><path d="M80 522H226M80 545H226" stroke="#8a5a2a" stroke-width="3"/>
         <rect x="88" y="396" width="130" height="90" rx="8" fill="#26343b"/><rect x="96" y="404" width="114" height="74" rx="3" fill="#8fd3f4"/>
         <use href="#folder" x="106" y="414" width="34" height="28"/><use href="#folder" x="152" y="414" width="34" height="28"/><use href="#folder" x="106" y="446" width="34" height="28"/>
         <path d="M70 488H236L226 502H80Z" fill="#dfe6ea"/>
       </g>
-      <g class="on p1 p2 p7">
+      <g class="on p1 p2 p8">
         <g class="sheet" style="--d:5%;--t:0s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
         <g class="sheet" style="--d:28%;--t:-.6s"><use href="#folder" x="-19" y="-16" width="38" height="32"/></g>
         <g class="sheet" style="--d:52%;--t:-1.2s"><use href="#page" x="-17" y="-20" width="34" height="40"/></g>
@@ -193,6 +196,22 @@ footer span{margin-right:auto}
       <text x="20" y="149" class="mono">JOHN/home/john/projects</text>
       <g id="files"></g>
     </g>
+
+    <g class="on p7">
+      <rect x="10" y="118" width="452" height="342" rx="12" fill="#0003"/>
+      <rect x="2" y="108" width="452" height="342" rx="12" fill="#fff"/>
+      <use href="#tick" x="18" y="130" width="42" height="42"/><text x="74" y="146">Silo home</text><text x="74" y="174" style="font-weight:400;font-size:20px">Last successful backup 2026-12-21 23:00</text>
+      <rect x="2" y="190" width="452" height="76" fill="#ffd9d3"/>
+      <use href="#alert" x="18" y="207" width="42" height="42"/><text x="74" y="223">Silo office</text><text x="74" y="251" style="font-weight:400;font-size:20px">Last backup failed 2026-12-21 23:00</text>
+      <text x="74" y="305" style="font-weight:400">3 directory trees selected for backup</text>
+      <path d="M18 326H438" stroke="#c3cdd2" stroke-width="2"/>
+      <text x="74" y="364" style="font-weight:400">Open</text><text x="74" y="400" style="font-weight:400">Backup schedule...</text><text x="74" y="436" style="font-weight:400">Backup now</text>
+      <rect x="2" y="470" width="452" height="58" rx="10" fill="#26343b"/>
+      <path d="M214 506l10-10 10 10" fill="none" stroke="#b9c8cf" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="246" y="474" width="50" height="50" rx="8" fill="#fff3"/><use href="#alert" x="253" y="481" width="36" height="36"/>
+      <path d="M310 494h9l10-8v26l-10-8h-9Z" fill="#b9c8cf"/><path d="M337 491q7 8 0 16" fill="none" stroke="#b9c8cf" stroke-width="3" stroke-linecap="round"/>
+      <text x="372" y="507" style="fill:#fff;font-weight:400">08:15</text>
+    </g>
   </svg>
 </div>
 
@@ -205,6 +224,7 @@ footer span{margin-right:auto}
   <a href="#silos" aria-label="Multiple locations" title="Multiple locations"><i></i></a>
   <a href="#versions-kept" aria-label="Recover files" title="Recover files"><i></i></a>
   <a href="#plain-files" aria-label="Plain files" title="Plain files"><i></i></a>
+  <a href="#status-visible" aria-label="Visible status" title="Visible status"><i></i></a>
   <a href="#get-started" aria-label="Get started" title="Get started"><i></i></a>
 </nav>
 
@@ -243,6 +263,12 @@ footer span{margin-right:auto}
   <h2>Backups should not rely on proprietary databases or file systems.</h2>
   <p class="why"><span>💣</span><span>Backups stored in vendor specific formats will become difficult to recover decades later if/when the software is discontinued.</span></p>
   <p class="why"><span>💡</span><span>Bup stores backups in the mundane EXT4/NTFS/APFS host filesystems to keep browsing, verifying and recovering backups trivial for the user. You don't need bup to recover your data.</span></p>
+</section>
+
+<section id="status-visible">
+  <h2>Backup status should be trivially verifiable.</h2>
+  <p class="why"><span>💣</span><span>A major common problem with automated backups (like rsync scripts) is detecting when the backup automation runs into problems and is no longer working.</span></p>
+  <p class="why"><span>💡</span><span>Bup implements a UI system tray interface for Windows, Linux and macOS systems to let the user observe at a glance when backups are not succeeding. On Windows, file icon overlays display per-file backup status so that omitted backups will be hard to miss.</span></p>
 </section>
 
 <section id="get-started">
