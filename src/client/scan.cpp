@@ -5,9 +5,20 @@
 #include <algorithm>
 #include <set>
 
+static bool hidden_excluded(const RuleChain& chain, const std::string& path, const FileInfo& fi)
+{
+    return fi.hidden && rules_excludes_hidden(chain, path);
+}
+
+bool scan_descends(const RuleChain& chain, const std::string& path, const FileInfo& fi)
+{
+    return fi.kind == FK_DIR && !hidden_excluded(chain, path, fi) && !rules_is_ignored(chain, path, true);
+}
+
 bool scan_selects(const RuleChain& chain, const std::string& path, const FileInfo& fi)
 {
     if (fi.kind != FK_FILE && fi.kind != FK_SYMLINK) return false;
+    if (hidden_excluded(chain, path, fi)) return false;
     if (rules_is_ignored(chain, path, false) || !rules_is_included(chain, path)) return false;
     return fi.kind == FK_SYMLINK || (!fi.cloud_only && !os_is_sparse(path, fi.size));
 }
@@ -55,6 +66,7 @@ static void scan_dir(ScanCtx* cx, const std::string& dir, RuleChain& chain, int6
         std::string path = path_join(dir, name);
         FileInfo fi;
         if (!os_stat(path, false, &fi)) continue;  // vanished
+        if (hidden_excluded(chain, path, fi)) continue;
         LocalEntry le;
         le.w.name = name;
         le.local_path = path;

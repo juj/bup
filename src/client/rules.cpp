@@ -143,16 +143,28 @@ bool rules_is_included(const RuleChain& chain, const std::string& abs_path)
     return state == 1;
 }
 
+bool rules_excludes_hidden(const RuleChain& chain, const std::string& abs_path)
+{
+    bool back_up = true;
+    for (const RuleLevel& l : chain.levels)
+        if (l.back_up_hidden && path_is_within(abs_path, l.base) && !path_equal(abs_path, l.base))
+            back_up = *l.back_up_hidden;
+    return !back_up;
+}
+
 bool rules_push_dir(RuleChain* chain, const std::string& dir, std::string* err)
 {
     if (!has_bup_dir(dir)) return true;
     DirConfig dc;
     if (!load_dir_config(dir, &dc, err)) return false;
-    if (dc.include.empty() && dc.ignore.empty()) return true;
+    // Only offered, and so only honored, on NTFS.
+    if (dc.back_up_hidden && !os_is_ntfs(dir)) dc.back_up_hidden.reset();
+    if (dc.include.empty() && dc.ignore.empty() && !dc.back_up_hidden) return true;
     RuleLevel l;
     l.base = dir;
     l.include = dc.include;
     l.ignore = dc.ignore;
+    l.back_up_hidden = dc.back_up_hidden;
     chain->levels.push_back(l);
     return true;
 }

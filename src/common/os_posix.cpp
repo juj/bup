@@ -155,6 +155,8 @@ void os_set_hidden(const std::string&) {}
 
 // ---- file systems ----------------------------------------------------------------
 
+bool os_is_ntfs(const std::string&) { return false; }
+
 int os_lock_file(const std::string& path, bool* busy)
 {
     *busy = false;

@@ -47,6 +47,7 @@ enum ControlId {
     ID_SCHED_INTERVAL,
     ID_SCHED_IDLE,
     ID_AUTOSTART,
+    ID_RULES_HIDDEN,
 };
 
 struct Panel {
@@ -593,9 +594,21 @@ static void edit_rules(Panel* p, const std::string& dir)
     form_label(&f, "&Leave out (ignore):");
     form_row(&f, 4, 90, true);
     HWND ign = form_editor(&f, join_lines(dc.ignore));
+    HWND hidden = nullptr;
+    if (os_is_ntfs(dir)) {
+        // Unless set here, the setting comes from an enclosing tree.
+        RuleChain chain;
+        std::string ignored;
+        bool on = true;
+        if (dc.back_up_hidden) on = *dc.back_up_hidden;
+        else if (rules_build_chain(dir, {}, &chain, &ignored)) on = !rules_excludes_hidden(chain, path_join(dir, "x"));
+        form_row(&f);
+        hidden = form_check(&f, "Back up &hidden files", ID_RULES_HIDDEN, on);
+    }
     if (run_save_dialog(&f, 560, 440)) {
         dc.include = split_lines(ctl_text(inc));
         dc.ignore = split_lines(ctl_text(ign));
+        if (hidden) dc.back_up_hidden = ctl_checked(hidden);
         if (!save_dir_config(dc, &err)) show_message(f.hwnd, TD_ERROR_ICON, "Cannot save the backup rules", err);
         else if (dc.include.empty())
             show_message(f.hwnd, TD_WARNING_ICON, "Nothing is selected for backup",

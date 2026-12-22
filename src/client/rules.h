@@ -18,8 +18,12 @@
 //     select it or one of its parent directories, and it is not ignored.
 //   * A directory is descended into unless it is ignored. '.bup' directories
 //     are never backed up.
+//   * Where "back_up_hidden" is false, files and directories with the hidden
+//     attribute are left out whatever the patterns say. The innermost config
+//     that sets it decides.
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -27,6 +31,7 @@ struct RuleLevel {
     std::string base;  // absolute directory the patterns are relative to
     std::vector<std::string> include;
     std::vector<std::string> ignore;
+    std::optional<bool> back_up_hidden;
 };
 
 struct RuleChain {
@@ -42,6 +47,8 @@ bool rule_matches(const std::string& pattern, const std::string& base, const std
 
 bool rules_is_ignored(const RuleChain& chain, const std::string& abs_path, bool is_dir);
 bool rules_is_included(const RuleChain& chain, const std::string& abs_path);
+// Is `abs_path` left out if it has the hidden attribute?
+bool rules_excludes_hidden(const RuleChain& chain, const std::string& abs_path);
 
 // Builds the chain for `dir`: global ignores plus every .bup/config.json
 // found in `dir` and its ancestors. Returns false on a malformed config.

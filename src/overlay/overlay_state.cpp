@@ -113,7 +113,7 @@ static std::shared_ptr<const DirRules> rules_for(const Config& c, const std::str
         for (const std::string& d : chain) {
             if (!r->selected || !path_is_within(d, tree) || path_equal(d, tree)) continue;
             FileInfo fi;
-            r->selected = !rules_is_ignored(r->chain, d, true) && os_stat(d, false, &fi) && fi.kind == FK_DIR;
+            r->selected = os_stat(d, false, &fi) && scan_descends(r->chain, d, fi);
         }
         if (r->selected) r->covered_since_ns = backup_covered_since_ns(c.g, dir);
     }
@@ -165,7 +165,7 @@ static OverlayState walk(const Config& c, const std::string& tree, const std::st
         FileInfo fi;
         if (!os_stat(p, false, &fi)) continue;
         if (fi.kind == FK_DIR) {
-            if (!rules_is_ignored(r->chain, p, true)) subdirs.push_back(p);
+            if (scan_descends(r->chain, p, fi)) subdirs.push_back(p);
             continue;
         }
         worst = std::max(worst, file_state(*r, p, fi));
@@ -248,6 +248,6 @@ OverlayState overlay_state(const std::string& path)
     if (path_equal(path, *tree)) return fi.kind == FK_DIR ? folder_state(path) : OVERLAY_NONE;
     auto r = rules_for(*c, *tree, path_dirname(path));
     if (!r->selected) return OVERLAY_NONE;
-    if (fi.kind == FK_DIR) return rules_is_ignored(r->chain, path, true) ? OVERLAY_NONE : folder_state(path);
+    if (fi.kind == FK_DIR) return scan_descends(r->chain, path, fi) ? folder_state(path) : OVERLAY_NONE;
     return file_state(*r, path, fi);
 }

@@ -128,9 +128,18 @@ bool load_dir_config(const std::string& dir, DirConfig* cfg, std::string* err)
     if (!parse_file(cfg->path, &j, &exists, err)) return false;
     cfg->include = string_list(j, "include");
     cfg->ignore = string_list(j, "ignore");
+    cfg->back_up_hidden.reset();
+    if (j.contains("back_up_hidden")) {
+        if (!j["back_up_hidden"].is_boolean()) {
+            *err = "invalid " + native_path(cfg->path) + ": back_up_hidden must be true or false";
+            return false;
+        }
+        cfg->back_up_hidden = j["back_up_hidden"].get<bool>();
+    }
     json extra = j;
     extra.erase("include");
     extra.erase("ignore");
+    extra.erase("back_up_hidden");
     cfg->extra_json = extra.dump();
     return true;
 }
@@ -140,6 +149,7 @@ bool save_dir_config(const DirConfig& cfg, std::string* err)
     json j = cfg.extra_json.empty() ? json::object() : json::parse(cfg.extra_json);
     j["include"] = cfg.include;
     j["ignore"] = cfg.ignore;
+    if (cfg.back_up_hidden) j["back_up_hidden"] = *cfg.back_up_hidden;
     std::string bupdir = path_join(cfg.dir, ".bup");
     bool created = !os_exists(bupdir);
     if (!make_dirs(bupdir, 0755)) {

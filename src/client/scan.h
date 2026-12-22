@@ -1,7 +1,8 @@
 // Walks a backup tree and produces the per-directory listings sent to silos.
 //
 // What is backed up:
-//   * regular files selected by the include/ignore rules (hidden files too)
+//   * regular files selected by the include/ignore rules (hidden files too,
+//     unless "back_up_hidden" is false)
 //   * symlinks whose target lies inside the tree being backed up are kept as
 //     symlinks; symlinks to files outside the tree are deep-copied (the
 //     target's content is backed up under the link's name); symlinks to
@@ -52,3 +53,5 @@ bool scan_tree(const std::string& top, const RuleChain& chain, ScanResult* out, 
 // True if a file named `path` with metadata `fi` would be part of a backup:
 // a regular file (not sparse or cloud-only) or a symlink, selected by `chain`.
 bool scan_selects(const RuleChain& chain, const std::string& path, const FileInfo& fi);
+// True if a backup would descend into the directory `path` with metadata `fi`.
+bool scan_descends(const RuleChain& chain, const std::string& path, const FileInfo& fi);

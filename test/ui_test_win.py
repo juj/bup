@@ -651,7 +651,18 @@ class TestWindow(UiTestCase):
         include, ignore = self.edits(dlg)
         self.assertEqual(text(include), "*")
         set_text(ignore, "*.jpg")
+        hidden, = [h for h in children(dlg) if text(h) == "Back up &hidden files"]
+        self.assertEqual(send(hidden, BM_GETCHECK), 1)
+        send(hidden, BM_CLICK)
         self.press(dlg, IDOK)
+        wait_for(lambda: u32.IsWindowEnabled(win), what="dialog to close")
+        with open(os.path.join(self.data, ".bup", "config.json")) as f:
+            self.assertIs(json.load(f)["back_up_hidden"], False)
+        self.press(win, TREE_EDIT)
+        dlg = self.wait_window("Backup rules")
+        hidden, = [h for h in children(dlg) if text(h) == "Back up &hidden files"]
+        self.assertEqual(send(hidden, BM_GETCHECK), 0)
+        self.press(dlg, IDCANCEL)
         wait_for(lambda: u32.IsWindowEnabled(win), what="dialog to close")
         self.press(win, BACKUP_NOW)
         wait_for(lambda: self.backed_up(silo, "notes.txt"), what="backup")

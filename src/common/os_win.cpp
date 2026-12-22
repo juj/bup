@@ -183,6 +183,7 @@ static void classify(DWORD attrs, DWORD tag, FileInfo* out)
     out->mode = dir ? 0755 : (attrs & FILE_ATTRIBUTE_READONLY) ? 0444 : 0644;
     out->cloud_only = !dir && (attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN |
                                         FILE_ATTRIBUTE_OFFLINE)) != 0;
+    out->hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0;
     out->kind = dir ? FK_DIR : FK_FILE;
     if (attrs & FILE_ATTRIBUTE_DEVICE) out->kind = FK_OTHER;
     if (!(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
@@ -662,6 +663,16 @@ const char* os_enable_compression(const std::string& dir)
     USHORT fmt = COMPRESSION_FORMAT_DEFAULT;
     DWORD got;
     return DeviceIoControl(h.h, FSCTL_SET_COMPRESSION, &fmt, sizeof fmt, nullptr, 0, &got, nullptr) ? "NTFS" : nullptr;
+}
+
+bool os_is_ntfs(const std::string& path)
+{
+    Handle h(open_entry(path, FILE_READ_ATTRIBUTES, true));
+    if (!h.ok()) return fail(GetLastError());
+    wchar_t name[MAX_PATH + 1];
+    if (!GetVolumeInformationByHandleW(h.h, nullptr, 0, nullptr, nullptr, nullptr, name, ARRAYSIZE(name)))
+        return fail(GetLastError());
+    return _wcsicmp(name, L"NTFS") == 0;
 }
 
 std::vector<std::string> os_mount_points() { return {}; }  // reported as FK_MOUNT instead

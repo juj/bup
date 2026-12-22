@@ -38,6 +38,7 @@ struct FileInfo {
     FileKind kind = FK_OTHER;
     bool link_to_dir = false;  // FK_SYMLINK: a Windows directory symlink
     bool cloud_only = false;   // reading would download the content (OneDrive, iCloud Drive etc.); not on Linux
+    bool hidden = false;       // has the hidden attribute (Windows only)
     uint64_t size = 0;
     int64_t mtime_ns = 0;
     int64_t btime_ns = 0;  // creation time, 0 if unknown
@@ -114,6 +115,7 @@ int os_lock_file(const std::string& path, bool* busy);
 // file system's name, or nullptr if it does not support that.
 const char* os_enable_compression(const std::string& dir);
 std::vector<std::string> os_mount_points();
+bool os_is_ntfs(const std::string& path);  // Windows only; false elsewhere
 
 // ---- names -----------------------------------------------------------------------
 

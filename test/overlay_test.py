@@ -103,6 +103,21 @@ class TestOverlay(it.BupTestCase):
         time.sleep(0.3)
         self.assertEqual([s(a), s(old)], ["ok", "ok"])
 
+    def test_hidden_files_left_out(self):
+        self.start()
+        hidden, inside, shown = self.path("h.txt"), self.path("hdir", "in.txt"), self.path("a.txt")
+        for f in (hidden, inside, shown):
+            it.write(f, "x")
+        for f in (hidden, self.path("hdir")):
+            it.run(["attrib", "+h", f])
+        s = self.probe.state
+        self.assertEqual([s(hidden), s(inside), s(shown)], ["pending"] * 3)
+        it.write(self.path(".bup", "config.json"), '{"include": ["*"], "back_up_hidden": false}')
+        time.sleep(0.3)
+        self.assertEqual([s(hidden), s(self.path("hdir")), s(inside), s(shown)], ["none", "none", "none", "pending"])
+        self.client.bup("backup", cwd=self.data)
+        self.probe.wait_state(self.data, "ok")
+
     def test_folder_states(self):
         self.start()
         deep = self.path("one", "two", "deep.txt")

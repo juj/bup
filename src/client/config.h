@@ -16,14 +16,18 @@
 // Per directory tree: <dir>/.bup/config.json
 // {
 //   "include": ["*"],                     // what to back up (git-style patterns)
-//   "ignore":  ["*.pdb", "build/"]        // what to leave out ("!pat" re-includes)
+//   "ignore":  ["*.pdb", "build/"],       // what to leave out ("!pat" re-includes)
+//   "back_up_hidden": true                // false leaves out files and folders with the
+//                                         // hidden attribute (NTFS on Windows only).
+//                                         // Unset: as in the enclosing tree, or else true
 // }
 // Because ~/.bup is itself a ".bup" directory, ~/.bup/config.json may also
-// carry "include"/"ignore" for the home directory tree.
+// carry these keys for the home directory tree.
 #pragma once
 
 #include <stdint.h>
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,6 +64,7 @@ struct DirConfig {
     std::string path;  // .../.bup/config.json
     std::vector<std::string> include;
     std::vector<std::string> ignore;
+    std::optional<bool> back_up_hidden;
     std::string extra_json;  // unknown keys, preserved on save
 };
 

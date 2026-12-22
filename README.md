@@ -268,7 +268,11 @@ Rules live in `.bup/config.json` in any directory and apply to that tree:
 * Ignore lists are evaluated from `global_ignore` in `~/.bup/config.json`,
   then from the outermost tree to the innermost; the last match wins. A
   nested config can therefore override a global ignore with `!*.pdb`.
-* Hidden files are backed up. `.bup` directories, devices, FIFOs, sockets
+* Hidden files are backed up. On Windows, `"back_up_hidden": false`, or
+  clearing *Back up hidden files* under *Edit rules…*, leaves out files and
+  folders with the hidden attribute, whatever the patterns say. This works on
+  NTFS only. A nested config can set it differently for its own directory.
+* `.bup` directories, devices, FIFOs, sockets
   and sparse files are not.
 * Symlinks that point inside the tree are stored as symlinks; absolute
   targets are rewritten as relative ones. Symlinks to files outside the

@@ -525,6 +525,39 @@ TEST(unreadable_files_are_not_missing_files)
     store_close(&s);
 }
 
+TEST(back_up_hidden_setting)
+{
+    TempDir t;
+    DirConfig dc;
+    std::string err;
+    CHECK(load_dir_config(t.path, &dc, &err));
+    CHECK(!dc.back_up_hidden);
+    dc.back_up_hidden = false;
+    CHECK(save_dir_config(dc, &err));
+    DirConfig back;
+    CHECK(load_dir_config(t.path, &back, &err));
+    CHECK(back.back_up_hidden && !*back.back_up_hidden);
+    CHECK(write_file_atomic(t.path + "/.bup/config.json", "{\"back_up_hidden\": \"no\"}", 0644));
+    CHECK(!load_dir_config(t.path, &back, &err));
+
+    RuleChain chain;
+    RuleLevel l;
+    l.base = "/p";
+    chain.levels.push_back(l);
+    CHECK(!rules_excludes_hidden(chain, "/p/a"));
+    chain.levels[0].back_up_hidden = false;
+    l.base = "/p/unset";
+    chain.levels.push_back(l);
+    l.base = "/p/keep";
+    l.back_up_hidden = true;
+    chain.levels.push_back(l);
+    CHECK(rules_excludes_hidden(chain, "/p/a"));
+    CHECK(rules_excludes_hidden(chain, "/p/unset/a"));
+    CHECK(rules_excludes_hidden(chain, "/p/keep"));  // its parent decides about the directory itself
+    CHECK(!rules_excludes_hidden(chain, "/p/keep/a"));
+    CHECK(!rules_excludes_hidden(chain, "/other/a"));
+}
+
 TEST(store_detects_case_sensitivity)
 {
     TempDir t;

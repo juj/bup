@@ -662,6 +662,39 @@ class TestRules(BupTestCase):
         self.assertNotIn("secret.key", listdir(dst))
         self.assertEqual(len(versions(dst, "secret")), 1)
 
+    @unittest.skipUnless(WINDOWS, "Windows only")
+    def test_hidden_files_left_out(self):
+        silo, client = self.setup_tree()
+        write(os.path.join(self.data, "a.txt"), "a")
+        write(os.path.join(self.data, ".dotfile"), "a name alone does not hide a file on Windows")
+        write(os.path.join(self.data, "h.txt"), "h")
+        write(os.path.join(self.data, "hdir", "inside.txt"), "not hidden itself")
+        write(os.path.join(self.data, "nested", "h2.txt"), "h2")
+        for p in ("h.txt", "hdir", os.path.join("nested", "h2.txt")):
+            run(["attrib", "+h", os.path.join(self.data, p)])
+        client.bup("backup", cwd=self.data)
+        dst = silo.path("JOHN", self.data)
+        self.assertEqual(listdir(dst), [".dotfile", "a.txt", "h.txt", "hdir", "nested"])
+
+        def set_hidden(directory, value):
+            path = os.path.join(directory, ".bup", "config.json")
+            cfg = json.loads(read(path)) if os.path.exists(path) else {}
+            cfg["back_up_hidden"] = value
+            write(path, json.dumps(cfg))
+
+        set_hidden(self.data, False)
+        client.bup("ignore", "*.tmp", cwd=self.data)  # rewriting the config keeps the setting
+        client.bup("backup", cwd=self.data)
+        self.assertFalse(os.path.exists(os.path.join(dst, "h.txt")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "hdir")))
+        self.assertFalse(os.path.exists(os.path.join(dst, "nested", "h2.txt")))
+        self.assertTrue(os.path.exists(os.path.join(dst, "a.txt")))
+        self.assertTrue(os.path.exists(os.path.join(dst, ".dotfile")))
+        set_hidden(os.path.join(self.data, "nested"), True)
+        client.bup("backup", cwd=self.data)
+        self.assertEqual(read(os.path.join(dst, "nested", "h2.txt")), b"h2")
+        self.assertFalse(os.path.exists(os.path.join(dst, "h.txt")))
+
     def test_not_in_tree(self):
         silo = self.new_silo()
         client = Client(self.base)
