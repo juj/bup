@@ -65,7 +65,7 @@ The communication protocol between client<->server is batched, i.e. the above fl
 
 The backup process does not need to strive to guarantee atomicity of snapshots, but instead implements a "eventual consistency with the client filesystem" behavior. That is, if the user is actively modifying files, while a backup is in progress, then the silo can acquire a partial state of backups. Eventually it will catch up when the system is idle, to create a full backup state. A silo does not need to store specific information to guarantee "This was the exact state of the filesystem at this precise time", so it does not need to implement atomicity mechanisms in the backup process.
 
-The `.bup` directories themselves are not backed up, but any other files and directories that start with `.` or are hidden on Windows, are backed up.
+The `.bup` directories themselves are not backed up, but any other files and directories that start with `.` or are hidden on Windows, are backed up by default. On Windows, each backup tree on an NTFS filesystem has a "Back up hidden files" setting (default on) that can be turned off to leave out files and directories that have the hidden attribute.
 
 Network communication details
 =============================
