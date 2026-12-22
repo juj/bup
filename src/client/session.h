@@ -3,6 +3,7 @@
 
 #include "client/config.h"
 #include "client/scan.h"
+#include "common/net.h"
 #include "common/os.h"
 #include "common/sha256.h"
 
@@ -14,8 +15,6 @@
 #include <mutex>
 #include <string>
 
-typedef struct ssl_ctx_st SSL_CTX;
-struct Conn;
 
 // SHA-256 results shared between the sessions of one backup run, so a file
 // is hashed once even when several silos ask for it.
@@ -68,6 +67,20 @@ void silo_disconnect(Conn* c);
 // Fetches the certificate fingerprint of a silo without logging in.
 bool silo_probe_fingerprint(const std::string& host, uint16_t port, std::string* fingerprint, std::string* err);
 
-// Runs a full backup of `scan` to one silo. Setting *cancel aborts it.
-void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st,
+// The connection to one silo during a backup run. It is opened when the first
+// tree is ready to be sent, and then reused for the other trees.
+struct SiloLink {
+    const SiloEntry* silo = nullptr;
+    SSL_CTX* ctx = nullptr;
+    Conn conn;
+    bool open = false;
+};
+
+// Backs up `scan` to one silo, connecting if needed. The link stays open for
+// the next tree unless the connection failed or the backup was cancelled.
+// Setting *cancel aborts the backup.
+void backup_to_silo(SiloLink* link, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st,
                     const std::atomic<bool>* cancel = nullptr);
+
+// Ends the session, if one is open, and frees the link's resources.
+void silo_link_close(SiloLink* link);

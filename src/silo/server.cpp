@@ -351,8 +351,13 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
             }
             break;
         }
+        case MSG_SYNC:
         case MSG_BYE:
-            // Everything this client sent must be stored before BYE_OK.
+            if (up.active) {
+                bad = true;
+                break;
+            }
+            // Everything this client sent must be stored before the answer.
             store_commit_soon(store);
             if (!store_wait_commits(store, sink.get(), 600000)) {
                 fatal = "storing the uploads took too long";
@@ -362,6 +367,10 @@ static void run_session(ServerShared* sh, int fd, std::string peer)
             store_apply_dir_mtimes(store, dir_mtimes);
             dir_mtimes.clear();
             store_sync(store);
+            if (f.type == MSG_SYNC) {
+                conn_queue(&c, MSG_SYNC_OK, std::string());
+                break;
+            }
             conn_queue(&c, MSG_BYE_OK, std::string());
             conn_flush(&c, 30000);
             clean_exit = true;

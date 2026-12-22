@@ -258,6 +258,15 @@ match exactly) and case sensitivity (a client with a case sensitive
 filesystem needs a silo that has one too; the silo tests its root), then
 the account password, which is stored on the silo as PBKDF2-SHA256.
 
+A backup run opens one connection per silo and uses it for all trees. After
+each tree the client sends `SYNC`. The silo then finishes storing the
+uploads, applies the directory timestamps, and flushes its index before it
+answers `SYNC_OK`; only then does the client record the tree as backed up.
+`BYE` does the same and ends the session. A connection failure fails only the
+current tree. Before the next tree, the client checks a kept connection with
+another `SYNC`, and reconnects if the silo has closed it or does not answer
+within 5 seconds.
+
 A backup sends one batched `DIR_LIST` per directory. The silo answers per
 entry: *unchanged*, *send hash*, or *send content*. Entries the silo has
 but the listing omits are archived as versions. The client keeps up to 16
@@ -299,7 +308,8 @@ On one machine with an ext4 disk, the first backup of 20,000 files of
 * **Creation time:** Linux cannot set a file's creation time, so the silo
   records it in its index rather than on disk; on Windows it is set on the
   stored file as well. Modification times are set
-  on disk, including directory mtimes, which are applied when a session ends.
+  on disk, including directory mtimes, which are applied on `SYNC`, at the end of
+  each tree.
 * **Shared hardlinks:** hardlinked duplicates share one inode, so they show
   the timestamp of the first copy on disk. The index keeps each file's own
   timestamps, and reflinks don't have this limitation.
@@ -325,7 +335,9 @@ On one machine with an ext4 disk, the first backup of 20,000 files of
   certificate pinning, protocol and case sensitivity mismatch, path-escape attempts,
   ransomware-style overwrites, multiple silos with one down, concurrent
   clients, `status`, `--all`, and the debug logs. It also covers batched
-  small-file uploads, and a silo killed in the middle of a backup.
+  small-file uploads, a silo killed in the middle of a backup, and reusing
+  the connection for several trees, including after a silo restart, an idle
+  timeout and a silent network failure between two trees.
 * `test/ui_test.py` starts `bup_ui` on a private D-Bus session bus and
   Xvfb. A fake StatusNotifierWatcher plays the desktop's tray host. The
   test checks icon registration and properties, and the menu contents. It

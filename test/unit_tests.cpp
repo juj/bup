@@ -726,7 +726,7 @@ TEST(store_group_commit)
     const int N = (int)COMMIT_MAX_FILES + 50;
     for (int i = 0; i < N; i++)
         store_queue_commit(&s, pending(sink, &s, (uint32_t)i + 1, "PC/g", "f" + std::to_string(i),
-                                       "content " + std::to_string(i % 600), 1000000000LL + i));
+                                       "content " + std::to_string(i % 600), 1000000000LL + i * 100));  // NTFS keeps 100 ns steps
     // Content already stored: queued without a temp file.
     store_queue_commit(&s, pending(sink, &s, 9999, "PC/g", "late", "content 7", 5));
     store_commit_soon(&s);
@@ -747,7 +747,7 @@ TEST(store_group_commit)
     CHECK_STR(slurp(dir + "/f1000"), "content 400");
     CHECK_STR(slurp(dir + "/late"), "content 7");
     FileInfo fi;
-    CHECK(os_stat(dir + "/f3", false, &fi) && fi.mtime_ns == 1000000003LL && (fi.mode & 0222) == 0);
+    CHECK(os_stat(dir + "/f3", false, &fi) && fi.mtime_ns == 1000000300LL && (fi.mode & 0222) == 0);
     std::vector<std::string> tmp;
     os_list_dir(t.path + "/.bups/tmp", &tmp);
     CHECK_EQ(tmp.size(), (size_t)0);

@@ -36,7 +36,7 @@ and pass their tests on Linux (Ubuntu 24) and Windows 10.
 ## Correctness and robustness
 
 9. **Protocol upgrades:** clients and silos must have exactly the same protocol
-   version (currently 2), so all of them must be upgraded together. Decide how
+   version (currently 4), so all of them must be upgraded together. Decide how
    upgrades should work, for example the silo accepting the previous version
    for a while.
 10. **Locked files on Windows:** files held open with exclusive locks (Outlook

@@ -17,6 +17,9 @@
 
 static const int CONNECT_TIMEOUT_MS = 15000;
 static const int STALL_TIMEOUT_S = 180;
+static const int SYNC_TIMEOUT_MS = 60000;
+// How long a connection kept from the previous tree may take to answer.
+static const int REUSE_CHECK_TIMEOUT_MS = 5000;
 static const size_t MAX_DIRS_IN_FLIGHT = 16;
 static const size_t MAX_OUTPUT_BACKLOG = 4u << 20;
 // Uploads sent but not yet confirmed. The silo confirms in batches once they
@@ -256,13 +259,15 @@ struct CurrentUpload {
     double started = 0, last_report = 0;
 };
 
+// The state of backing up one tree over a connection.
 struct Session {
+    explicit Session(Conn& c) : conn(c) {}
     const SiloEntry* silo;
     const ScanResult* scan;
     Printer* out;
     BackupStats* st;
     std::string prefix;
-    Conn conn;
+    Conn& conn;
     Hasher hasher;
 
     size_t next_dir = 0;
@@ -723,38 +728,80 @@ static void run_loop(Session* s)
     }
 }
 
-void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st,
+static void link_drop(SiloLink* link)
+{
+    conn_close(&link->conn);
+    link->conn = Conn();
+    link->open = false;
+}
+
+// Asks the silo to complete everything sent so far and waits for the answer.
+static bool link_sync(SiloLink* link, int timeout_ms)
+{
+    conn_queue(&link->conn, MSG_SYNC, std::string());
+    Frame f;
+    return conn_recv(&link->conn, &f, timeout_ms) && f.type == MSG_SYNC_OK;
+}
+
+// Makes sure the link has a working connection.
+static bool link_open(SiloLink* link, Printer* out, const std::string& prefix, std::string* err)
+{
+    const SiloEntry& silo = *link->silo;
+    if (link->open) {
+        // The connection was idle while other silos finished and this tree was
+        // scanned. The silo may have closed it (idle timeout, restart) or the
+        // network may have dropped it silently, so try it first.
+        if (link_sync(link, REUSE_CHECK_TIMEOUT_MS)) return true;
+        LOGI("silo %s: idle connection lost (%s), reconnecting", silo.name.c_str(), link->conn.err.c_str());
+        link_drop(link);
+    }
+    if (!link->ctx) link->ctx = tls_client_ctx(err);
+    if (!link->ctx) return false;
+    std::string silo_name;
+    if (!silo_connect(silo, link->ctx, &link->conn, &silo_name, err)) {
+        link_drop(link);
+        return false;
+    }
+    link->open = true;
+    out->line(prefix, "connected to silo '%s' at %s:%u", silo_name.c_str(), silo.host.c_str(), silo.port);
+    return true;
+}
+
+void silo_link_close(SiloLink* link)
+{
+    if (link->open) {
+        silo_disconnect(&link->conn);
+        link_drop(link);
+    }
+    if (link->ctx) SSL_CTX_free(link->ctx);
+    link->ctx = nullptr;
+}
+
+void backup_to_silo(SiloLink* link, const ScanResult& scan, HashCache* cache, Printer* out, BackupStats* st,
                     const std::atomic<bool>* cancel)
 {
+    const SiloEntry& silo = *link->silo;
     *st = BackupStats();
     st->started_ns = now_ns();
     st->started = st->started_ns / 1000000000LL;
     st->files = scan.files;
+    std::string prefix = "[" + silo.name + "] ";
     std::string err;
-    SSL_CTX* ctx = tls_client_ctx(&err);
-    if (!ctx) {
+    LOGI("backup of %s to silo %s (%s:%u)", scan.top.c_str(), silo.name.c_str(), silo.host.c_str(), silo.port);
+    if (!link_open(link, out, prefix, &err)) {
         st->error = err;
         st->finished = now_seconds();
+        LOGE("silo %s: %s", silo.name.c_str(), err.c_str());
         return;
     }
-    Session* s = new Session();
+    uint64_t wire_before = link->conn.bytes_sent + link->conn.bytes_received;
+    Session* s = new Session(link->conn);
     s->silo = &silo;
     s->scan = &scan;
     s->out = out;
     s->st = st;
-    s->prefix = "[" + silo.name + "] ";
+    s->prefix = prefix;
     s->cancel = cancel;
-    std::string silo_name;
-    LOGI("backup of %s to silo %s (%s:%u)", scan.top.c_str(), silo.name.c_str(), silo.host.c_str(), silo.port);
-    if (!silo_connect(silo, ctx, &s->conn, &silo_name, &err)) {
-        st->error = err;
-        st->finished = now_seconds();
-        LOGE("silo %s: %s", silo.name.c_str(), err.c_str());
-        SSL_CTX_free(ctx);
-        delete s;
-        return;
-    }
-    out->line(s->prefix, "connected to silo '%s' at %s:%u", silo_name.c_str(), silo.host.c_str(), silo.port);
 
     s->hasher.scan = &scan;
     s->hasher.cache = cache;
@@ -770,18 +817,16 @@ void backup_to_silo(const SiloEntry& silo, const ScanResult& scan, HashCache* ca
     }
     s->hasher.th.join();
 
-    if (s->fatal.empty()) {
-        conn_queue(&s->conn, MSG_BYE, std::string());
-        Frame f;
-        if (!conn_recv(&s->conn, &f, 60000) || f.type != MSG_BYE_OK) s->fatal = "silo did not confirm the end of the backup";
-    }
-    st->bytes_on_wire = s->conn.bytes_sent + s->conn.bytes_received;
-    conn_close(&s->conn);
+    // The tree counts as backed up only after the silo confirmed this.
+    if (s->fatal.empty() && !link_sync(link, SYNC_TIMEOUT_MS)) s->fatal = "silo did not confirm the end of the backup";
+    st->bytes_on_wire = link->conn.bytes_sent + link->conn.bytes_received - wire_before;
     st->ok = s->fatal.empty() && st->failed == 0;
     if (!s->fatal.empty()) st->error = s->fatal;
     else if (st->failed) st->error = std::to_string(st->failed) + " file(s) could not be backed up";
     st->finished = now_seconds();
     LOGI("silo %s finished: ok=%d %s", silo.name.c_str(), st->ok, st->error.c_str());
-    SSL_CTX_free(ctx);
+    // After a failure, requests may still be under way: the next tree needs a
+    // new connection.
+    if (!s->fatal.empty()) link_drop(link);
     delete s;
 }

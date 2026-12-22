@@ -152,6 +152,10 @@ void run_backups(const GlobalConfig& g, const std::vector<std::string>& targets,
         return;
     }
 
+    // One connection per silo, shared by all trees.
+    std::vector<SiloLink> links(silos.size());
+    for (size_t i = 0; i < silos.size(); i++) links[i].silo = &silos[i];
+
     res->ok = true;
     for (const std::string& target : targets) {
         if (opt.cancel && *opt.cancel) {
@@ -189,7 +193,7 @@ void run_backups(const GlobalConfig& g, const std::vector<std::string>& targets,
         std::vector<std::thread> threads;
         for (size_t i = 0; i < silos.size(); i++) {
             tr.silos[i].silo = silos[i].name;
-            threads.emplace_back(backup_to_silo, std::cref(silos[i]), std::cref(scan), &cache, out,
+            threads.emplace_back(backup_to_silo, &links[i], std::cref(scan), &cache, out,
                                  &tr.silos[i].stats, opt.cancel);
         }
         for (std::thread& t : threads) t.join();
@@ -221,6 +225,7 @@ void run_backups(const GlobalConfig& g, const std::vector<std::string>& targets,
         notify_backup_state_changed(scan, covered_before);
         res->trees.push_back(tr);
     }
+    for (SiloLink& l : links) silo_link_close(&l);
     os_close(lock_fd);
 }
 

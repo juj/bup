@@ -31,6 +31,8 @@ const char* msg_type_name(uint8_t t)
     case MSG_UPLOAD_SMALL: return "UPLOAD_SMALL";
     case MSG_BYE: return "BYE";
     case MSG_BYE_OK: return "BYE_OK";
+    case MSG_SYNC: return "SYNC";
+    case MSG_SYNC_OK: return "SYNC_OK";
     }
     return "UNKNOWN";
 }

@@ -29,7 +29,7 @@ import unittest
 
 BUP = None
 SILO = None
-PROTOCOL_VERSION = 3
+PROTOCOL_VERSION = 4
 BIG_SMALL_LIMIT = 64 * 1024  # BUP_SMALL_FILE_MAX: smaller files are never asked for by hash
 WINDOWS = os.name == "nt"
 MAGIC = 0x42555031
@@ -72,12 +72,12 @@ class Silo:
     def add_user(self, account, password):
         run([SILO, "adduser", account, "--password-stdin"], env=self.env, input=password + "\n")
 
-    def start(self):
+    def start(self, *extra):
         port_file = os.path.join(self.home, "port")
         if os.path.exists(port_file):
             os.unlink(port_file)
         self.log = open(os.path.join(self.home, "silo.out"), "a")
-        args = [SILO, "--verbose", "serve", "--port", str(self.port or 0), "--port-file", port_file]
+        args = [SILO, "--verbose", "serve", "--port", str(self.port or 0), "--port-file", port_file] + list(extra)
         self.proc = subprocess.Popen(args, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
         for _ in range(100):
             if os.path.exists(port_file):  # written atomically
@@ -221,6 +221,70 @@ class RawClient:
         self.sock.close()
 
 
+class Relay:
+    """Forwards TCP connections to a silo. Clearing `flow` holds back all traffic
+    of the connections accepted so far, like a network that silently drops it."""
+
+    def __init__(self, port):
+        self.target = port
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self.listener.getsockname()[1]
+        self.flow = threading.Event()
+        self.flow.set()
+        self.closed = False
+        self.socks = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                a, _ = self.listener.accept()
+            except OSError:
+                return
+            b = socket.create_connection(("127.0.0.1", self.target))
+            self.socks += [a, b]
+            for src, dst in ((a, b), (b, a)):
+                threading.Thread(target=self._pump, args=(src, dst, self.flow), daemon=True).start()
+
+    def _pump(self, src, dst, flow):
+        try:
+            while True:
+                data = src.recv(65536)
+                flow.wait()
+                if not data or self.closed:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        for s in (src, dst):
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def freeze(self):
+        """Holds back the current connections for good; new ones work."""
+        self.flow.clear()
+        self.frozen, self.flow = self.flow, threading.Event()
+        self.flow.set()
+
+    def close(self):
+        self.closed = True
+        self.listener.close()
+        for e in (self.flow, getattr(self, "frozen", self.flow)):
+            e.set()
+        for s in self.socks:
+            s.close()
+
+
+def wait_until(cond, what, timeout=20):
+    end = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > end:
+            raise AssertionError("timed out waiting for " + what)
+        time.sleep(0.02)
+
+
 def parse_error(payload):
     code = struct.unpack(">I", payload[:4])[0]
     n = struct.unpack(">I", payload[4:8])[0]
@@ -260,8 +324,8 @@ class BupTestCase(unittest.TestCase):
             return False
         return any(t is self for t, _ in result.failures + result.errors)
 
-    def new_silo(self, name="silo", accounts=None):
-        s = Silo(self.base, name, accounts).start()
+    def new_silo(self, name="silo", accounts=None, args=()):
+        s = Silo(self.base, name, accounts).start(*args)
         self.silos.append(s)
         return s
 
@@ -891,6 +955,104 @@ class TestSilosAndSecurity(BupTestCase):
         client = Client(self.base)
         p = client.add_silo(silo, check=False)
         self.assertNotEqual(p.returncode, 0)  # takes effect without restart
+
+
+    def test_sync_keeps_the_session_open(self):
+        silo = self.new_silo()
+        c = RawClient(silo.port)
+        self.assertEqual(c.hello("JOHN", "pw-john")[0], 2)
+        for i in range(2):  # two "trees" in one session
+            name = b"/tree%d" % i
+            c.send(10, struct.pack(">I", i + 1) + s32(name) + struct.pack(">qI", 1600000000 * 10**9, 0))
+            self.assertEqual(c.recv()[0], 11)  # DIR_RESULT
+            c.send(32, b"")
+            self.assertEqual(c.recv(), (33, b""))  # SYNC_OK
+            # Directory times are in place as soon as SYNC is answered.
+            st = os.stat(os.path.join(silo.root, "JOHN", "tree%d" % i))
+            self.assertEqual(int(st.st_mtime), 1600000000)
+        c.send(30, b"")
+        self.assertEqual(c.recv()[0], 31)  # BYE_OK
+        c.close()
+
+    def between_trees(self, action, silo_args=()):
+        """Backs up two trees to silos A and B, and calls action(a, relay) when A
+        is done with the first tree while B still works on it. Returns A and the
+        output. A is reached through `relay`."""
+        a = self.new_silo("silo_a", args=silo_args)
+        b = self.new_silo("silo_b")
+        relay_a, relay_b = Relay(a.port), Relay(b.port)
+        self.addCleanup(relay_a.close)
+        self.addCleanup(relay_b.close)
+        client = Client(self.base)
+        for name, silo, relay in (("A", a, relay_a), ("B", b, relay_b)):
+            client.bup("silo", "add", name, "127.0.0.1:%d" % relay.port, "--account", "JOHN",
+                       "--password-stdin", "--yes", input="pw-john\n")
+        trees = [os.path.join(self.base, t) for t in ("tree1", "tree2")]
+        for t in trees:
+            write(os.path.join(t, "f.txt"), "content of " + os.path.basename(t))
+            client.bup("include", "*", cwd=t)
+        logins, syncs = a.output().count("logged in"), a.debug_log().count("<- SYNC")
+        relay_b.flow.clear()  # B now hangs in the TLS handshake
+        result = []
+        th = threading.Thread(target=lambda: result.append(client.bup("--verbose", "backup", "--all", check=False)))
+        th.start()
+        try:
+            wait_until(lambda: a.debug_log().count("<- SYNC") > syncs, "the first tree on A", 10)
+            time.sleep(0.3)  # let the answer reach the client
+            action(a, relay_a)
+        finally:
+            relay_b.flow.set()
+            th.join()
+        p = result[0]
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for silo in (a, b):
+            for t in trees:
+                self.assertEqual(read(silo.path("JOHN", t, "f.txt")), read(os.path.join(t, "f.txt")))
+        self.assertEqual(p.stdout.count("[B] connected"), 1, p.stdout)
+        self.assertEqual(p.stdout.count("[A] backup complete"), 2, p.stdout)
+        return p.stdout, a.output().count("logged in") - logins
+
+    def test_connection_reused_for_all_trees(self):
+        out, logins = self.between_trees(lambda a, relay: None)
+        self.assertEqual(out.count("[A] connected"), 1, out)
+        self.assertEqual(logins, 1)
+
+    def test_silo_restarted_between_trees(self):
+        def restart(a, relay):
+            a.stop()
+            a.start()
+        out, logins = self.between_trees(restart)
+        self.assertEqual(out.count("[A] connected"), 2, out)
+        self.assertEqual(logins, 2)
+
+    def test_idle_timeout_between_trees(self):
+        out, logins = self.between_trees(
+            lambda a, relay: wait_until(lambda: "idle timeout" in a.output(), "the idle timeout", 8),
+            silo_args=("--idle-timeout", "1"))
+        self.assertEqual(out.count("[A] connected"), 2, out)
+        self.assertEqual(logins, 2)
+
+    def test_connection_silently_lost_between_trees(self):
+        out, logins = self.between_trees(lambda a, relay: relay.freeze())
+        self.assertEqual(out.count("[A] connected"), 2, out)
+        self.assertEqual(logins, 2)
+
+    def test_failed_tree_does_not_affect_the_next(self):
+        """A tree with a broken configuration fails; the session goes on with the next."""
+        silo = self.new_silo()
+        client = Client(self.base)
+        client.add_silo(silo)
+        trees = [os.path.join(self.base, t) for t in ("tree1", "tree2", "tree3")]
+        for t in trees:
+            write(os.path.join(t, "f.txt"), os.path.basename(t))
+            client.bup("include", "*", cwd=t)
+        write(os.path.join(trees[1], ".bup", "config.json"), "{ not json")
+        logins = silo.output().count("logged in")
+        p = client.bup("backup", "--all", check=False)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(p.stdout.count("backup complete"), 2, p.stdout)
+        self.assertEqual(silo.output().count("logged in") - logins, 1)
+        self.assertEqual(read(silo.path("JOHN", trees[2], "f.txt")), b"tree3")
 
 
 class TestStatusAndCli(BupTestCase):

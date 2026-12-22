@@ -33,7 +33,7 @@
 
 static const uint32_t BUP_MAGIC = 0x42555031;  // "BUP1"
 // Bump whenever the wire format changes. Client and silo must match exactly.
-static const uint32_t BUP_PROTOCOL_VERSION = 3;
+static const uint32_t BUP_PROTOCOL_VERSION = 4;
 static const uint16_t BUP_DEFAULT_PORT = 47474;
 static const uint32_t BUP_MAX_FRAME = 64u << 20;
 static const uint32_t BUP_UPLOAD_CHUNK = 256u << 10;
@@ -61,8 +61,12 @@ enum MsgType : uint8_t {
     MSG_UPLOAD_END = 22,
     MSG_UPLOAD_RESULTS = 23,
     MSG_UPLOAD_SMALL = 24,
-    MSG_BYE = 30,
+    MSG_BYE = 30,  // like SYNC, then ends the session
     MSG_BYE_OK = 31,
+    // Completes the backup of one tree: SYNC_OK means that everything sent so
+    // far is safely on the silo's disk. The session stays open for more.
+    MSG_SYNC = 32,
+    MSG_SYNC_OK = 33,
 };
 
 enum ErrorCode : uint32_t {
