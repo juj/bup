@@ -5,6 +5,7 @@
 #include "common/tls.h"
 #include "common/util.h"
 #include "common/wire.h"
+#include "ui/gtk/gnome_shell.h"
 
 #include <gtk/gtk.h>
 #include <openssl/ssl.h>
@@ -17,6 +18,9 @@ struct Panel {
     GtkWidget* window;
     GtkWidget* notebook;
 
+    GtkWidget* tray_box;    // shown if the desktop cannot show the tray icon
+    GtkWidget* tray_label;
+    GtkWidget* tray_btn;
     GtkWidget* silos_label;
     GtkWidget* summary_label;
     GtkWidget* backup_btn;
@@ -182,9 +186,57 @@ static GtkWidget* add_button(GtkWidget* row, const char* label, GCallback cb, gp
 static void on_backup_now(GtkButton*, Panel* p) { app_start_backup(p->app, false); }
 static void on_cancel(GtkButton*, Panel* p) { app_cancel_backup(p->app); }
 
+static void on_add_tray_icon(GtkButton*, Panel* p)
+{
+    std::string err;
+    if (!gnome_tray_install(&err)) show_message(p->window, GTK_MESSAGE_ERROR, "Cannot add the tray icon", err);
+    panel_update_status(p);
+}
+
+static void update_tray_notice(Panel* p)
+{
+    std::string text;
+    bool can_install = false;
+    if (tray_host_missing(p->app->tray)) {
+        switch (gnome_tray_state()) {
+        case GNOME_TRAY_AVAILABLE:
+            text = "GNOME does not show tray icons by itself. bup can add its icon to the top bar with a small "
+                   "GNOME Shell extension.";
+            can_install = true;
+            break;
+        case GNOME_TRAY_INSTALLED:
+            text = "bup's icon appears in the top bar after you log out and back in.";
+            break;
+        case GNOME_TRAY_EXTENSIONS_OFF:
+            text = "bup's icon is not shown because GNOME extensions are turned off. Turn them on in the "
+                   "Extensions app.";
+            break;
+        case GNOME_TRAY_UNSUPPORTED:
+            text = "GNOME does not show tray icons by itself. Install the AppIndicator extension to see bup's icon.";
+            break;
+        case GNOME_TRAY_NOT_GNOME:
+            text = "This desktop does not show tray icons. To open this window again, start bup again.";
+            break;
+        }
+        text += " Backups run in the background either way.";
+    }
+    gtk_label_set_text(GTK_LABEL(p->tray_label), text.c_str());
+    gtk_widget_set_visible(p->tray_box, !text.empty());
+    gtk_widget_set_visible(p->tray_btn, can_install);
+}
+
 static GtkWidget* build_status_tab(Panel* p)
 {
     GtkWidget* box = page_box();
+    p->tray_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    p->tray_label = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(p->tray_label), 0);
+    gtk_label_set_line_wrap(GTK_LABEL(p->tray_label), TRUE);
+    gtk_box_pack_start(GTK_BOX(p->tray_box), p->tray_label, TRUE, TRUE, 0);
+    p->tray_btn = add_button(p->tray_box, "_Add tray icon", G_CALLBACK(on_add_tray_icon), p);
+    gtk_widget_set_valign(p->tray_btn, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(box), p->tray_box, FALSE, FALSE, 0);
+
     p->silos_label = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(p->silos_label), 0);
     gtk_label_set_selectable(GTK_LABEL(p->silos_label), TRUE);
@@ -219,6 +271,7 @@ static GtkWidget* build_status_tab(Panel* p)
 void panel_update_status(Panel* p)
 {
     App* a = p->app;
+    update_tray_notice(p);
     std::string markup;
     if (!a->cfg_error.empty()) {
         gchar* e = g_markup_escape_text(a->cfg_error.c_str(), -1);

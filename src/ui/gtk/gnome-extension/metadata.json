@@ -1,0 +1,7 @@
+{
+  "uuid": "bup@juj.github.io",
+  "name": "bup backup tray icon",
+  "description": "Shows the icon of the bup backup daemon (bup_ui) in the top bar. Installed by bup_ui --install.",
+  "url": "https://github.com/juj/bup",
+  "shell-version": ["45", "46", "47", "48"]
+}

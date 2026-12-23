@@ -168,7 +168,9 @@ full list of commands.
 
 `bup_ui` keeps backups running in the background and shows their state as a
 tray icon. Run `bup_ui --install` once to add it to the applications menu and
-start it at login. `--uninstall` removes both.
+start it at login. On Debian's GNOME this also installs a small GNOME Shell
+extension that shows the icon; log out and back in once to load it.
+`--uninstall` removes all of it.
 
 * **Tray icon:** green ✓ means every silo has a recent backup. Blue ↑ means
   a backup is running. Orange ! means a backup is overdue or was never made.
@@ -205,9 +207,22 @@ GNOME shows such icons through its preinstalled AppIndicator extension, and
 KDE and most other desktops support them natively. Click behaviour follows
 each desktop. On Ubuntu's GNOME, a click opens the menu, a double-click
 opens the window, and GNOME does not show tooltips. On KDE, a left click opens
-the window and a right click opens the menu. If no tray host is present,
-`bup_ui` still runs backups on schedule, and running `bup_ui` again
-opens the window.
+the window and a right click opens the menu.
+
+Stock GNOME, as on Debian 13, has no tray, and only a GNOME Shell extension can
+add an icon to its top bar. bup brings its own, which shows nothing but bup's
+icon: a left click opens the window, a right click the menu. It needs no
+administrator rights or additional packages. `bup_ui --install` installs it if
+the desktop has no other tray host, and so does *Add tray icon* on the window's
+*Status* tab. GNOME loads new extensions only at login, so log out and back in
+afterwards; the same goes for running `--install` again to update it with a new
+version of bup. The extension supports GNOME 45 to 48 and is tested with
+Debian 13's GNOME 48. On other versions, install the AppIndicator extension
+(`gnome-shell-extension-appindicator`). If that is running, bup uses it, and its
+own extension shows nothing.
+
+If no tray host is present, `bup_ui` still runs backups on schedule, its window
+says why there is no icon, and running `bup_ui` again opens the window.
 
 **Desktop integration on Windows:** a left click on the icon opens the window,
 a right click the menu. Windows hides new icons behind the `^` arrow at first;
@@ -406,6 +421,10 @@ On one machine with an ext4 disk, the first backup of 20,000 files of
   checks *Backup now* (files arrive on a real silo), scheduled and repeated
   backups, failure display and retry back-off, Quit, Activate, single
   instance hand-over, outside config changes, and `--install`.
+* `test/gnome_shell_test.py` installs the GNOME Shell extension into a real
+  GNOME Shell, headless and on a private bus with its own HOME, and clicks the
+  icon and its menu with a virtual mouse. It is skipped if GNOME Shell 45 to 48
+  is not installed.
 * `test/ui_test_win.py` does the same on Windows. It runs `bup_ui` on a
   separate, invisible desktop with a fake taskbar, and also drives the
   settings window: silos, rules, schedule, message boxes and screenshots.

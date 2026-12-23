@@ -353,9 +353,59 @@ class TestTray(UiTestCase):
         self.assertIn("--background", text)
         self.assertIn(os.path.realpath(UI), text)
         self.assertTrue(os.path.exists(launcher))
+        # The desktop has a tray host, so it needs no GNOME extension.
+        self.assertFalse(os.path.exists(os.path.join(client.home, ".local", "share", "gnome-shell")))
         subprocess.run([UI, "--uninstall"], env=env, check=True, capture_output=True)
         self.assertFalse(os.path.exists(autostart))
         self.assertFalse(os.path.exists(launcher))
+
+    def has_owner(self, name):
+        return self.conn.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                   "NameHasOwner", GLib.Variant("(s)", (name,)), None, Gio.DBusCallFlags.NONE,
+                                   5000, None).unpack()[0]
+
+    def test_missing_tray_host_noticed(self):
+        silo, client = self.make_client({"enabled": False})
+        missing = "nothing on this desktop shows tray icons"
+        self.start_ui(client)
+        wait_for(lambda: self.has_owner("io.github.juj.bup.Tray"), what="name for the GNOME extension")
+        pump(0.3)
+        self.assertNotIn(missing, self.debug_log())
+        self.watcher.close()
+        wait_for(lambda: missing in self.debug_log(), what="missing tray host noticed")
+        self.watcher = FakeWatcher(self.conn)
+        wait_for(lambda: self.watcher.items, what="tray icon registration")
+        # The GNOME extension counts as a tray host as well.
+        name = Gio.bus_own_name_on_connection(self.conn, "io.github.juj.bup.TrayHost", Gio.BusNameOwnerFlags.NONE,
+                                              None, None)
+        wait_for(lambda: "GNOME extension is running" in self.debug_log(), what="GNOME extension noticed")
+        self.watcher.close()
+        wait_for(lambda: "StatusNotifierWatcher went away" in self.debug_log().split("extension is running")[1],
+                 what="watcher gone")
+        pump(0.3)
+        self.assertEqual(self.debug_log().count(missing), 1)
+        Gio.bus_unown_name(name)
+        self.watcher = FakeWatcher(self.conn)
+
+    def test_install_on_unsupported_gnome(self):
+        """A GNOME Shell version that the extension was not made for gets a hint instead."""
+        self.watcher.close()
+        info = Gio.DBusNodeInfo.new_for_xml("<node><interface name='org.gnome.Shell'>"
+                                            "<property name='ShellVersion' type='s' access='read'/></interface></node>")
+        reg = self.conn.register_object("/org/gnome/Shell", info.interfaces[0], None,
+                                        lambda *args: GLib.Variant("s", "99.1"), None)
+        name = Gio.bus_own_name_on_connection(self.conn, "org.gnome.Shell", Gio.BusNameOwnerFlags.NONE, None, None)
+        wait_for(lambda: self.has_owner("org.gnome.Shell"), what="fake GNOME Shell")
+        client = it.Client(self.base)
+        p = subprocess.Popen([UI, "--install"], env=self.ui_env(client), stdout=subprocess.PIPE, text=True)
+        wait_for(lambda: p.poll() is not None, what="bup_ui --install")
+        out = p.communicate()[0]
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("AppIndicator", out)
+        self.assertFalse(os.path.exists(os.path.join(client.home, ".local", "share", "gnome-shell")))
+        Gio.bus_unown_name(name)
+        self.conn.unregister_object(reg)
+        self.watcher = FakeWatcher(self.conn)
 
 
 def main():

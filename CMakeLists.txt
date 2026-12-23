@@ -169,6 +169,13 @@ else()
     pkg_check_modules(GTK3 IMPORTED_TARGET gtk+-3.0)
   endif()
   if(GTK3_FOUND)
+    # The GNOME Shell extension is built into the program; `bup_ui --install` writes it out.
+    set(BUP_GNOME_EXTENSION_DIR ${CMAKE_CURRENT_SOURCE_DIR}/src/ui/gtk/gnome-extension)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      ${BUP_GNOME_EXTENSION_DIR}/metadata.json ${BUP_GNOME_EXTENSION_DIR}/extension.js)
+    file(READ ${BUP_GNOME_EXTENSION_DIR}/metadata.json GNOME_EXTENSION_METADATA)
+    file(READ ${BUP_GNOME_EXTENSION_DIR}/extension.js GNOME_EXTENSION_JS)
+    configure_file(src/ui/gtk/gnome_extension_data.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/gnome_extension_data.h @ONLY)
     add_executable(bup_ui
       src/ui/app.cpp
       src/ui/gtk/main.cpp
@@ -176,7 +183,9 @@ else()
       src/ui/gtk/tray.cpp
       src/ui/gtk/idle.cpp
       src/ui/gtk/desktop.cpp
+      src/ui/gtk/gnome_shell.cpp
     )
+    target_include_directories(bup_ui PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(bup_ui PRIVATE bup_ui_core PkgConfig::GTK3)
   else()
     message(STATUS "GTK 3 not found (apt install libgtk-3-dev): bup_ui will not be built")
@@ -226,6 +235,12 @@ if(BUILD_TESTING)
       add_test(NAME ui_tests
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test.py
                 --ui $<TARGET_FILE:bup_ui> --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
+      foreach(test test_icon_menu_and_clicks test_icon_follows_bup_ui_and_other_hosts test_window_offers_the_extension)
+        add_test(NAME gnome_shell_${test}
+          COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/gnome_shell_test.py
+                  --ui $<TARGET_FILE:bup_ui> --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>
+                  TestGnomeShell.${test})
+      endforeach()
     endif()
   endif()
 endif()

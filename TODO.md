@@ -13,14 +13,14 @@ on macOS (Apple silicon).
    tested. Extended attributes (Finder tags, resource forks) are not backed up.
 2. **SSH keys:** the specification mentions "passwords/SSH keys" in the config
    and in the config panel. Only password login is implemented.
-3. **Debian 13 GNOME:** this is the desktop the specification names, but only
-   Ubuntu 24 has been tested. Stock Debian GNOME has no StatusNotifierItem host
-   unless `gnome-shell-extension-appindicator` is installed. Without it,
-   bup_ui still runs scheduled backups, but no icon appears and nothing tells
-   the user why.
+3. **GNOME versions:** the GNOME Shell extension that shows the icon on Debian 13
+   supports GNOME 45 to 48 and has been tested with 48 only. Later versions need
+   checking, in particular the click handling, before they are added to
+   `metadata.json` and `gnome_shell.cpp`.
 4. **Left-click on Linux:** the specification says left-click opens the config
-   panel. On GNOME, the AppIndicator extension opens the menu on a click and
-   the panel on a double-click. Windows and macOS follow the specification.
+   panel. On GNOME, the AppIndicator extension (Ubuntu) opens the menu on a click
+   and the panel on a double-click. bup's own extension (Debian), Windows and
+   macOS follow the specification.
 5. **`bup backup --all`:** the specification says it backs up every tree under
    a `.bup` directory anywhere on the filesystem. The implementation backs up
    the roots registered in `~/.bup/config.json` instead. A `.bup` directory
@@ -75,8 +75,7 @@ on macOS (Apple silicon).
     macOS would make large trees cheap to rescan and allow near-continuous
     backups.
 17. **Alerts when backups stall:** besides the icon colour, show a desktop
-    notification when a silo has had no successful backup for N days. Also
-    detect a missing tray host (item 3) and tell the user.
+    notification when a silo has had no successful backup for N days.
 18. **Per-tree silo selection:** all trees go to all silos by default. Allow
     overrides, for example keeping a large media folder on the home silo only.
 19. **Bandwidth and power:** add rate limits, pause on metered connections and

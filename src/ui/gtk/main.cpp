@@ -3,6 +3,7 @@
 #include "common/util.h"
 #include "common/wire.h"
 #include "ui/app.h"
+#include "ui/gtk/gnome_shell.h"
 #include "ui/panel.h"
 #include "ui/platform.h"
 #include "ui/tray.h"
@@ -56,8 +57,10 @@ static void usage()
         "\n"
         "options:\n"
         "  --background     start without opening the window (used at login)\n"
-        "  --install        add bup to the applications menu and start it at login\n"
-        "  --uninstall      remove both again\n"
+        "  --install        add bup to the applications menu and start it at login; on a\n"
+        "                   GNOME desktop without tray icons, also install a GNOME Shell\n"
+        "                   extension that shows bup's icon\n"
+        "  --uninstall      remove all of these again\n"
         "  --verbose        write a debug log to ~/.bup/debug_bup_ui.log\n"
         "  --version        print version information\n");
 }
@@ -98,6 +101,41 @@ static gboolean on_tick(gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+static bool bus_name_has_owner(const char* name)
+{
+    GDBusConnection* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, nullptr);
+    if (!conn) return false;
+    GVariant* v = g_dbus_connection_call_sync(conn, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+                                              "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", name),
+                                              G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 2000, nullptr, nullptr);
+    gboolean owned = FALSE;
+    if (v) {
+        g_variant_get(v, "(b)", &owned);
+        g_variant_unref(v);
+    }
+    g_object_unref(conn);
+    return owned;
+}
+
+// The part of --install that makes GNOME show the icon, if it needs one.
+static bool install_gnome_tray(std::string* err)
+{
+    bool update = gnome_tray_files_exist();  // possibly from an older bup_ui
+    if (!update && bus_name_has_owner("org.kde.StatusNotifierWatcher")) return true;
+    GnomeTrayState state = gnome_tray_state();
+    if (state == GNOME_TRAY_NOT_GNOME && !update) return true;
+    if (state == GNOME_TRAY_UNSUPPORTED) {
+        printf("bup has no tray icon support for this GNOME version. Install the AppIndicator extension\n"
+               "(on Debian: gnome-shell-extension-appindicator) to see bup's icon.\n");
+        return true;
+    }
+    if (!gnome_tray_install(err)) return false;
+    printf("Installed the GNOME Shell extension that shows bup's icon. Log out and back in to load it.\n");
+    if (gnome_tray_state() == GNOME_TRAY_EXTENSIONS_OFF)
+        printf("GNOME extensions are turned off. Turn them on in the Extensions app to see the icon.\n");
+    return true;
+}
+
 static gboolean on_unix_signal(gpointer data)
 {
     app_quit((App*)data);
@@ -111,6 +149,10 @@ static void on_startup(GApplication*, App* a)
     cb.menu_clicked = [a](int id) { app_menu_clicked(a, id); };
     cb.menu_about_to_show = [a]() { app_refresh(a); };
     cb.activation_token = [a](const std::string& t) { a->activation_token = t; };
+    cb.host_changed = [a]() {
+        if (tray_host_missing(a->tray)) LOGW("tray: nothing on this desktop shows tray icons");
+        if (a->panel) panel_update_status(a->panel);
+    };
     a->tray = tray_create("bup", "bup backup", cb);
     g_application_hold(G_APPLICATION(a->gtk));  // keep running without windows
     app_refresh(a);
@@ -163,7 +205,8 @@ int main(int argc, char** argv)
 
     if (install || uninstall) {
         std::string err;
-        if (!set_launcher(install, &err) || !set_autostart(install, &err)) {
+        if (!set_launcher(install, &err) || !set_autostart(install, &err) ||
+            !(install ? install_gnome_tray(&err) : gnome_tray_uninstall(&err))) {
             fprintf(stderr, "bup_ui: %s\n", err.c_str());
             return 1;
         }

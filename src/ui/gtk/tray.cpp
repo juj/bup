@@ -12,6 +12,11 @@
 static const char* SNI_PATH = "/StatusNotifierItem";
 static const char* MENU_PATH = "/MenuBar";
 
+// Used with bup's own GNOME Shell extension (gnome-extension/extension.js):
+// it finds the icon by the first name and owns the second one while enabled.
+static const char* ITEM_NAME = "io.github.juj.bup.Tray";
+static const char* EXTENSION_NAME = "io.github.juj.bup.TrayHost";
+
 static const char* SNI_XML =
     "<node>"
     " <interface name='org.kde.StatusNotifierItem'>"
@@ -91,8 +96,10 @@ struct Tray {
     std::string id, title;
     TrayCallbacks cb;
     std::string bus_name;
-    guint owner_id = 0;
-    guint watch_id = 0;
+    guint owner_id = 0, item_owner_id = 0;
+    guint watch_id = 0, extension_watch_id = 0;
+    // Whether the StatusNotifierWatcher and the GNOME extension are running; -1: not known yet.
+    int watcher_present = -1, extension_present = -1;
     GDBusConnection* conn = nullptr;
     GDBusNodeInfo* sni_info = nullptr;
     GDBusNodeInfo* menu_info = nullptr;
@@ -446,9 +453,18 @@ static void register_with_watcher(Tray* t)
         t);
 }
 
+static void set_present(Tray* t, int* present, bool value)
+{
+    if (*present == (int)value) return;
+    *present = value;
+    if (t->cb.host_changed) t->cb.host_changed();
+}
+
 static void watcher_appeared(GDBusConnection*, const gchar*, const gchar*, gpointer data)
 {
-    register_with_watcher((Tray*)data);
+    Tray* t = (Tray*)data;
+    register_with_watcher(t);
+    set_present(t, &t->watcher_present, true);
 }
 
 static void watcher_vanished(GDBusConnection*, const gchar*, gpointer data)
@@ -456,6 +472,20 @@ static void watcher_vanished(GDBusConnection*, const gchar*, gpointer data)
     Tray* t = (Tray*)data;
     if (t->registered) LOGW("tray: StatusNotifierWatcher went away; waiting for it to return");
     t->registered = false;
+    set_present(t, &t->watcher_present, false);
+}
+
+static void extension_appeared(GDBusConnection*, const gchar*, const gchar*, gpointer data)
+{
+    Tray* t = (Tray*)data;
+    LOGI("tray: bup's GNOME extension is running");
+    set_present(t, &t->extension_present, true);
+}
+
+static void extension_vanished(GDBusConnection*, const gchar*, gpointer data)
+{
+    Tray* t = (Tray*)data;
+    set_present(t, &t->extension_present, false);
 }
 
 static void on_bus_acquired(GDBusConnection* conn, const gchar*, gpointer data)
@@ -483,6 +513,11 @@ static void on_name_acquired(GDBusConnection* conn, const gchar* name, gpointer 
     LOGI("tray: owns bus name %s", name);
     t->watch_id = g_bus_watch_name_on_connection(conn, "org.kde.StatusNotifierWatcher", G_BUS_NAME_WATCHER_FLAGS_NONE,
                                                  watcher_appeared, watcher_vanished, t, nullptr);
+    // The icon and the menu are exported by now, so the extension can read them right away.
+    t->item_owner_id = g_bus_own_name_on_connection(conn, ITEM_NAME, G_BUS_NAME_OWNER_FLAGS_NONE, nullptr, nullptr,
+                                                    nullptr, nullptr);
+    t->extension_watch_id = g_bus_watch_name_on_connection(conn, EXTENSION_NAME, G_BUS_NAME_WATCHER_FLAGS_NONE,
+                                                           extension_appeared, extension_vanished, t, nullptr);
 }
 
 static void on_name_lost(GDBusConnection*, const gchar* name, gpointer)
@@ -509,6 +544,8 @@ void tray_destroy(Tray* t)
 {
     if (!t) return;
     if (t->watch_id) g_bus_unwatch_name(t->watch_id);
+    if (t->extension_watch_id) g_bus_unwatch_name(t->extension_watch_id);
+    if (t->item_owner_id) g_bus_unown_name(t->item_owner_id);
     if (t->conn && t->sni_reg) g_dbus_connection_unregister_object(t->conn, t->sni_reg);
     if (t->conn && t->menu_reg) g_dbus_connection_unregister_object(t->conn, t->menu_reg);
     if (t->owner_id) g_bus_unown_name(t->owner_id);
@@ -558,3 +595,5 @@ void tray_set_tooltip(Tray* t, const std::string& title, const std::string& text
 }
 
 bool tray_is_registered(Tray* t) { return t->registered; }
+
+bool tray_host_missing(Tray* t) { return t->watcher_present == 0 && t->extension_present == 0; }
