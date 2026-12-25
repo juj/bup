@@ -1,10 +1,10 @@
 // bup_ui for macOS: persistent backup daemon with a menu bar icon and
 // settings window.
 #include "common/log.h"
-#include "common/sha256.h"
 #include "common/util.h"
 #include "common/wire.h"
 #include "ui/app.h"
+#include "ui/mac/finder_ipc.h"
 #include "ui/mac/ui_mac.h"
 #include "ui/panel.h"
 #include "ui/platform.h"
@@ -37,6 +37,8 @@ static void usage()
         "  --background     start without opening the window (used at login)\n"
         "  --install        install \"bup backup\" in ~/Applications and start it at login\n"
         "  --uninstall      remove both again\n"
+        "  --install-overlays, --uninstall-overlays\n"
+        "                   show the backup state on file icons in the Finder, or stop it\n"
         "  --verbose        write a debug log to ~/.bup/debug_bup_ui.log\n"
         "  --version        print version information\n");
 }
@@ -110,6 +112,7 @@ static void shut_down()
         else a->worker.join();
     }
     tray_destroy(a->tray);
+    finder_stop();
     log_close();
     fflush(stdout);
     // Skip static destructors: a detached worker may still be using them.
@@ -249,6 +252,7 @@ int main(int argc, char** argv)
 {
     os_init_process();
     bool verbose = false, background = false, install = false, uninstall = false;
+    int overlays = -1;
     std::string screenshot_dir;
     for (int i = 1; i < argc; i++) {
         std::string arg = argv[i];
@@ -256,6 +260,8 @@ int main(int argc, char** argv)
         else if (arg == "--background") background = true;
         else if (arg == "--install") install = true;
         else if (arg == "--uninstall") uninstall = true;
+        else if (arg == "--install-overlays") overlays = 1;
+        else if (arg == "--uninstall-overlays") overlays = 0;
         else if (arg == "--screenshot" && i + 1 < argc) screenshot_dir = normalize_path(argv[++i]);
         else if (arg == "--help" || arg == "-h") {
             usage();
@@ -284,10 +290,19 @@ int main(int argc, char** argv)
             return 0;
         }
 
+        if (overlays >= 0) {
+            std::string err;
+            if (!overlays_change(overlays == 1, &err)) {
+                fprintf(stderr, "bup_ui: %s\n", err.c_str());
+                return 1;
+            }
+            printf(overlays ? "The Finder shows the backup state on file icons while bup_ui is running.\n"
+                            : "The Finder no longer shows the backup state.\n");
+            return 0;
+        }
+
         if (screenshot_dir.empty()) {
-            std::string home = os_fold_case(home_dir());
-            std::string id = "io.github.juj.bup." + sha256_bytes(home.data(), home.size()).hex().substr(0, 16);
-            CFStringRef name = CFStringCreateWithCString(nullptr, id.c_str(), kCFStringEncodingUTF8);
+            CFStringRef name = CFStringCreateWithCString(nullptr, bup_instance_name().c_str(), kCFStringEncodingUTF8);
             if (!own_port(name)) {
                 // Without --background, ask the other instance to show its window.
                 LOGI("another instance is running; %s", background ? "exiting" : "activating it");
@@ -321,6 +336,8 @@ int main(int argc, char** argv)
             tray_destroy(a->tray);
             return ok ? 0 : 1;
         }
+
+        finder_start();
 
         // Keeps App Nap from slowing down the schedule and backups. The Mac
         // itself may sleep, except during a backup (see tray_set_icon).

@@ -13,6 +13,7 @@ This repository contains, for Linux, Windows 10 or newer, and macOS:
 | `bup`   | command line client: choose what to back up, run backups, show status |
 | `bup_ui` | backup daemon with a tray icon and a settings window (GTK 3 / Win32 / Cocoa) |
 | `bup_overlay.dll` | Windows only: shows the backup state on file icons in Explorer |
+| `bup_finder` | macOS only: the same for the Finder; `bup_ui` installs it |
 
 ## Building
 
@@ -265,6 +266,24 @@ handlers of the others. Look under
 On files that several programs mark, the others win: bup asks for a low
 priority.
 
+## Icon overlays in the Finder (macOS)
+
+The Finder shows the same green and orange dots, by the same rules. Turn them on
+with *Show in Finder* on the *Backup trees* tab or with
+`bup_ui --install-overlays`; both install *bup backup* in `~/Applications` if it
+is not there yet. `bup_ui --uninstall-overlays` or *Hide in Finder* turns them
+off. macOS lists the extension under System Settings > General > Login Items &
+Extensions.
+
+* The dots are there only while `bup_ui` runs. The extension itself runs in a
+  sandbox without access to your files and asks `bup_ui` for the states.
+* Changes show up after a second or two. For changes that other computers make
+  on a network volume, it can take longer.
+* After building a new version, run `bup_ui --install` again, and quit and
+  reopen *bup backup*.
+* The Finder shows only one dot per file. For folders that another program such
+  as Dropbox also marks, either one can win.
+
 ## Choosing what to back up
 
 Rules live in `.bup/config.json` in any directory and apply to that tree:
@@ -431,6 +450,8 @@ On one machine with an ext4 disk, the first backup of 20,000 files of
 * `test/ui_test_mac.py` does the same on macOS, in the real login session, so
   icons and windows appear for a moment. It loads a small library
   (`ui_probe_mac.mm`) into `bup_ui` that presses its buttons and reads its texts.
+* `test/finder_test_mac.py` runs the Finder extension's code against a real
+  `bup_ui` and real backups, with a small program in the Finder's place.
 * `test/overlay_test.py` checks the overlay DLL against real backups, through
   its COM interface and by asking the Windows shell which overlay it would
   draw. It needs no administrator rights.

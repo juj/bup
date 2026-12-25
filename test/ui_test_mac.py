@@ -254,7 +254,17 @@ class TestTray(UiTestCase):
             info = plistlib.load(f)
         self.assertEqual(info["CFBundleIdentifier"], "io.github.juj.bup")
         self.assertEqual(os.listdir(os.path.dirname(app)), ["bup backup.app"])  # nothing left over
-        it.run(["/usr/bin/codesign", "--verify", "--strict", app])
+        it.run(["/usr/bin/codesign", "--verify", "--strict", "--deep", app])
+        ext = os.path.join(app, "Contents", "PlugIns", "bup_finder.appex")
+        rights = plistlib.loads(it.run(["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", ext]).stdout.encode())
+        with open(os.path.join(ext, "Contents", "Info.plist"), "rb") as f:
+            info = plistlib.load(f)
+        self.assertEqual(rights, {"com.apple.security.app-sandbox": True,
+                                  "com.apple.security.temporary-exception.mach-lookup.global-name": [info["BupPort"]]})
+        # Only for the user's own home, as macOS has one list of extensions per user.
+        p = subprocess.run([UI, "--install-overlays"], env=env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("own home folder", p.stderr)
         it.run(["/usr/bin/sips", "-g", "pixelWidth", os.path.join(app, "Contents", "Resources", "bup.icns")])
         self.assertIn("bup_ui", it.run([exe, "--version"], env=env).stdout)
         it.run([exe, "--install"], env=env)  # from the installed copy: keeps it
@@ -378,6 +388,10 @@ class TestWindow(UiTestCase):
         wait_for(lambda: not os.path.exists(agent), what="login item removal")
 
 
+def has_login_session():
+    return subprocess.run(["launchctl", "managername"], capture_output=True, text=True).stdout.strip() == "Aqua"
+
+
 def main():
     global UI, PROBE
     ap = argparse.ArgumentParser()
@@ -389,7 +403,7 @@ def main():
     it.BUP = os.path.abspath(args.bup)
     it.SILO = os.path.abspath(args.silo)
     # Without a login session (ssh, CI), there is no menu bar.
-    if subprocess.run(["launchctl", "managername"], capture_output=True, text=True).stdout.strip() != "Aqua":
+    if not has_login_session():
         print("skipping bup_ui tests: not in a graphical login session")
         return 0
     prog = unittest.main(argv=[sys.argv[0]] + rest, exit=False)

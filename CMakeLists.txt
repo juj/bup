@@ -156,12 +156,22 @@ elseif(APPLE)
     src/ui/mac/tray.mm
     src/ui/mac/idle.cpp
     src/ui/mac/desktop.mm
+    src/ui/mac/finder.mm
+    src/overlay/overlay_state.cpp
   )
   add_executable(bup_ui ${BUP_UI_MAC_SOURCES})
   set_source_files_properties(${BUP_UI_MAC_SOURCES} PROPERTIES COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
   target_link_libraries(bup_ui PRIVATE bup_ui_core "-framework AppKit")
   target_link_options(bup_ui PRIVATE "LINKER:-sectcreate,__TEXT,__info_plist,${CMAKE_CURRENT_BINARY_DIR}/Info.plist")
   set_target_properties(bup_ui PROPERTIES LINK_DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/Info.plist)
+
+  # Finder extension that shows the backup state on file icons. `bup_ui
+  # --install` puts it into the application bundle.
+  add_executable(bup_finder src/ui/mac/finder_sync.mm)
+  target_compile_options(bup_finder PRIVATE -fobjc-arc -fapplication-extension)
+  target_link_libraries(bup_finder PRIVATE bup_common "-framework AppKit" "-framework FinderSync")
+  target_link_options(bup_finder PRIVATE -fapplication-extension LINKER:-e,_NSExtensionMain)
+  add_dependencies(bup_ui bup_finder)
 else()
   # GTK 3. Optional: skipped when missing.
   find_package(PkgConfig)
@@ -231,6 +241,14 @@ if(BUILD_TESTING)
         # A window that opens takes the focus, which closes the other's menu.
         set_tests_properties(ui_${suite} PROPERTIES RESOURCE_LOCK screen)
       endforeach()
+      # Runs the Finder extension's code without the Finder.
+      add_executable(bup_finder_probe test/finder_probe_mac.mm src/ui/mac/finder_sync.mm)
+      target_compile_options(bup_finder_probe PRIVATE -fobjc-arc)
+      target_link_libraries(bup_finder_probe PRIVATE bup_common "-framework AppKit" "-framework FinderSync")
+      add_test(NAME ui_TestFinder
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/finder_test_mac.py
+                --ui $<TARGET_FILE:bup_ui> --probe $<TARGET_FILE:bup_finder_probe>
+                --bup $<TARGET_FILE:bup> --silo $<TARGET_FILE:bups>)
     elseif(TARGET bup_ui)
       add_test(NAME ui_tests
         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/ui_test.py

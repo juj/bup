@@ -49,6 +49,9 @@ struct Panel {
     std::vector<TreeRow> tree_rows;
     NSButton *tree_edit_btn, *tree_open_btn, *tree_remove_btn;
     NSTextField* global_ignore;
+    NSTextField* overlays_label;
+    NSButton* overlays_btn;
+    bool overlays_on = false;
 
     NSButton *sched_enabled, *sched_autostart;
     NSTextField *sched_interval, *sched_idle, *sched_info;
@@ -289,6 +292,7 @@ static void edit_rules(Panel* p, const std::string& dir);
 static void on_tree_add(Panel* p);
 static void on_tree_remove(Panel* p);
 static void on_global_ignore(Panel* p);
+static void on_overlays(Panel* p);
 static void save_schedule(Panel* p);
 static void on_autostart(Panel* p);
 static NSView* table_cell(Panel* p, NSTableView* table, NSInteger col, NSInteger row);
@@ -354,6 +358,7 @@ static void update_buttons(Panel* p)
 }
 - (void)treeRemove:(id)sender { on_tree_remove(p); }
 - (void)globalIgnore:(id)sender { on_global_ignore(p); }
+- (void)overlays:(id)sender { on_overlays(p); }
 - (void)privacySettings:(id)sender
 {
     [NSWorkspace.sharedWorkspace
@@ -929,6 +934,40 @@ static void on_global_ignore(Panel* p)
     });
 }
 
+static void show_overlays_row(Panel* p)
+{
+    set_text(p->overlays_label, p->overlays_on
+                                    ? "The Finder shows the backup state on file icons (green: backed up, orange: changed)."
+                                    : "The Finder can show the backup state on file icons.");
+    p->overlays_btn.title = p->overlays_on ? @"Hide in Finder" : @"Show in Finder";
+}
+
+// It can also be changed in System Settings.
+static void update_overlays_row(Panel* p)
+{
+    auto on = std::make_shared<bool>();
+    run_async([on] { *on = overlays_enabled(); },
+              [p, on] {
+                  if (!p->overlays_btn.enabled) return;  // being changed
+                  p->overlays_on = *on;
+                  show_overlays_row(p);
+              });
+}
+
+static void on_overlays(Panel* p)
+{
+    bool on = !p->overlays_on;
+    p->overlays_btn.enabled = NO;
+    auto err = std::make_shared<std::string>();
+    run_async([on, err] { overlays_change(on, err.get()); },
+              [p, on, err] {
+                  p->overlays_btn.enabled = YES;
+                  if (err->empty()) p->overlays_on = on;
+                  else show_message(active_window(p), NSAlertStyleCritical, "Could not change the Finder icons", *err);
+                  show_overlays_row(p);
+              });
+}
+
 static NSView* build_trees_tab(Panel* p)
 {
     NSStackView* c = make_column();
@@ -948,6 +987,11 @@ static NSView* build_trees_tab(Panel* p)
     add_wide(c, make_row(@[
         p->global_ignore, make_button(@"Global ignore patterns...", p->ctl, @selector(globalIgnore:))
     ]));
+    p->overlays_label = make_label("", true);
+    [p->overlays_label setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    p->overlays_btn = make_button(@"Show in Finder", p->ctl, @selector(overlays:));
+    add_wide(c, make_row(@[ p->overlays_label, p->overlays_btn ]));
+    show_overlays_row(p);
     NSTextField* privacy = make_label("macOS protects some folders, such as Mail and Photos. To back them up, allow \"bup "
                                       "backup\" Full Disk Access.",
                                       true);
@@ -1178,6 +1222,7 @@ Panel* panel_create(App* a)
 void panel_present(Panel* p, PanelTab tab, const std::string&)
 {
     if (!p->win.attachedSheet) [p->tabs selectTabViewItemAtIndex:(NSInteger)tab];
+    update_overlays_row(p);
     if (p->win.miniaturized) [p->win deminiaturize:nil];
     // The replacement in macOS 14 leaves the window behind others when the
     // request comes from another process (bup_ui started again).

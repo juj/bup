@@ -5,15 +5,20 @@
 #include "client/scan.h"
 #include "client/status.h"
 #include "common/os.h"
-#include "common/os_win.h"
 #include "common/util.h"
+
+#ifdef _WIN32
+#include "common/os_win.h"
 
 #include <windows.h>
 #include <shlobj.h>
+#else
+#include <pthread.h>
+#endif
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
-#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -28,6 +33,11 @@ static const double RECHECK_S = 0.2;
 // than FOLDER_COST times what it took to compute, whichever is longer.
 static const double FOLDER_AGE_S = 3.0;
 static const double FOLDER_COST = 20.0;
+#ifdef __APPLE__
+// Without a reported change, only after this time: network volumes do not
+// report the changes that other computers make.
+static const double FOLDER_UNCHANGED_AGE_S = 60.0;
+#endif
 
 struct PathLess {
     bool operator()(const std::string& a, const std::string& b) const { return os_name_compare(a, b) < 0; }
@@ -54,6 +64,7 @@ static std::mutex g_mu;  // guards everything below
 static std::shared_ptr<const Config> g_cfg;
 static std::string g_cfg_stamp;
 static double g_cfg_checked = -1;
+static double g_reported_change = -1;  // see overlay_files_changed(); looked at again if older
 static std::map<std::string, std::shared_ptr<const DirRules>, PathLess> g_dirs;
 
 static std::string file_stamp(const std::string& path)
@@ -67,7 +78,7 @@ static std::shared_ptr<const Config> current_config()
 {
     double now = monotonic_seconds();
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_cfg && now - g_cfg_checked < RECHECK_S) return g_cfg;
+    if (g_cfg && now - g_cfg_checked < RECHECK_S && g_cfg_checked > g_reported_change) return g_cfg;
     g_cfg_checked = now;
     std::string stamp = file_stamp(global_config_path());
     if (g_cfg && stamp == g_cfg_stamp) return g_cfg;
@@ -98,8 +109,8 @@ static std::shared_ptr<const DirRules> rules_for(const Config& c, const std::str
         std::lock_guard<std::mutex> lk(g_mu);
         auto it = g_dirs.find(dir);
         if (it != g_dirs.end()) old = it->second;
+        if (old && now - old->checked < RECHECK_S && old->checked > g_reported_change) return old;
     }
-    if (old && now - old->checked < RECHECK_S) return old;
 
     auto r = std::make_shared<DirRules>();
     std::vector<std::string> chain = path_chain(dir);
@@ -143,12 +154,13 @@ struct FolderState {
     OverlayState state = OVERLAY_NONE;
     double computed = -1;  // time, < 0: never
     double cost = 0;
+    bool dirty = false;  // a change was reported since
 };
 
 static std::mutex g_folder_mu;
 static std::condition_variable g_folder_cv;
 static std::map<std::string, FolderState, PathLess> g_folders;
-static std::deque<std::string> g_queue;
+static std::multimap<double, std::string> g_queue;  // by the time at which to look at the folder
 static std::set<std::string, PathLess> g_queued;
 static bool g_worker_started;
 
@@ -178,17 +190,39 @@ static OverlayState walk(const Config& c, const std::string& tree, const std::st
     return worst;
 }
 
+#ifdef _WIN32
+static void folder_changed(const std::string& dir)
+{
+    SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, os_wide_native(dir).c_str(), nullptr);
+}
+#else
+static void (*g_listener)();
+static void folder_changed(const std::string&)
+{
+    if (g_listener) g_listener();
+}
+#endif
+
 static void worker_main()
 {
     // Low CPU, disk and memory priority: this only decorates icons.
+#ifdef _WIN32
     SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
     for (;;) {
         std::string dir;
         {
             std::unique_lock<std::mutex> lk(g_folder_mu);
-            g_folder_cv.wait(lk, [] { return !g_queue.empty(); });
-            dir = g_queue.front();
-            g_queue.pop_front();
+            for (;;) {
+                double wait = g_queue.empty() ? 3600 : g_queue.begin()->first - monotonic_seconds();
+                if (wait <= 0) break;
+                g_folder_cv.wait_for(lk, std::chrono::duration<double>(wait));
+            }
+            dir = g_queue.begin()->second;
+            g_queue.erase(g_queue.begin());
+            g_folders[dir].dirty = false;  // changes from now on count again
         }
         FolderState f;
         double start = monotonic_seconds();
@@ -206,10 +240,11 @@ static void worker_main()
             if (g_folders.size() > 5000) g_folders.clear();
             FolderState& cur = g_folders[dir];
             changed = cur.state != f.state;
+            f.dirty = cur.dirty;
             cur = f;
             g_queued.erase(dir);
         }
-        if (changed) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, os_wide_native(dir).c_str(), nullptr);
+        if (changed) folder_changed(dir);
     }
 }
 
@@ -219,17 +254,27 @@ static OverlayState folder_state(const std::string& dir)
     FolderState f;
     auto it = g_folders.find(dir);
     if (it != g_folders.end()) f = it->second;
-    double age = monotonic_seconds() - f.computed;
-    if ((f.computed < 0 || age > std::max(FOLDER_AGE_S, f.cost * FOLDER_COST)) && g_queued.insert(dir).second) {
+    double now = monotonic_seconds();
+    double due = f.computed < 0 ? now : f.computed + std::max(FOLDER_AGE_S, f.cost * FOLDER_COST);
+#ifdef __APPLE__
+    // Nobody asks again without a reason, so a change that comes too early is
+    // looked at later.
+    bool look = f.computed < 0 || f.dirty || now >= std::max(due, f.computed + FOLDER_UNCHANGED_AGE_S);
+#else
+    bool look = now >= due;
+#endif
+    if (look && g_queued.insert(dir).second) {
         if (!g_worker_started) {
+#ifdef _WIN32
             // The thread lives as long as the process, so the DLL must too.
             HMODULE self;
             GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                                (const wchar_t*)&worker_main, &self);
+#endif
             std::thread(worker_main).detach();
             g_worker_started = true;
         }
-        g_queue.push_back(dir);
+        g_queue.emplace(due, dir);
         g_folder_cv.notify_one();
     }
     return f.state;
@@ -251,3 +296,31 @@ OverlayState overlay_state(const std::string& path)
     if (fi.kind == FK_DIR) return scan_descends(r->chain, path, fi) ? folder_state(path) : OVERLAY_NONE;
     return file_state(*r, path, fi);
 }
+
+#ifdef __APPLE__
+std::vector<std::string> overlay_trees()
+{
+    auto c = current_config();
+    return c->usable ? c->trees : std::vector<std::string>();
+}
+
+void overlay_set_listener(void (*changed)()) { g_listener = changed; }
+
+void overlay_files_changed(const std::string& dir)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_reported_change = monotonic_seconds();
+    }
+    std::lock_guard<std::mutex> lk(g_folder_mu);
+    if (dir.empty()) {
+        for (auto& f : g_folders) f.second.dirty = true;
+        return;
+    }
+    for (std::string d = dir;; d = path_dirname(d)) {
+        auto it = g_folders.find(d);
+        if (it != g_folders.end()) it->second.dirty = true;
+        if (is_root_path(d)) break;
+    }
+}
+#endif

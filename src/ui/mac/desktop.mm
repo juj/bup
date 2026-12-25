@@ -1,21 +1,35 @@
-// Desktop integration on macOS: an application bundle in ~/Applications, and
-// a launch agent that starts it at login.
+// Desktop integration on macOS: an application bundle in ~/Applications with
+// the Finder extension inside, and a launch agent that starts it at login.
 #include "common/log.h"
 #include "common/util.h"
 #include "ui/app.h"
+#include "ui/mac/finder_ipc.h"
 #include "ui/mac/ui_mac.h"
 
 #include <errno.h>
 #include <mach-o/getsect.h>
 #include <mach-o/ldsyms.h>
+#include <pwd.h>
+#include <unistd.h>
 
 static NSString* const BUNDLE_ID = @"io.github.juj.bup";
+static NSString* const FINDER_BUNDLE_ID = @"io.github.juj.bup.finder";  // must begin with the app's
 
 static std::string app_path() { return home_dir() + "/Applications/bup backup.app"; }
 static std::string app_exe() { return app_path() + "/Contents/MacOS/bup_ui"; }
+static std::string extension_path(const std::string& app) { return app + "/Contents/PlugIns/bup_finder.appex"; }
 static std::string agent_path() { return home_dir() + "/Library/LaunchAgents/io.github.juj.bup.plist"; }
 
 static NSString* ns(const std::string& path) { return [NSFileManager.defaultManager stringWithFileSystemRepresentation:path.c_str() length:path.size()]; }
+
+static bool write_plist(const std::string& path, NSDictionary* d)
+{
+    NSData* xml = [NSPropertyListSerialization dataWithPropertyList:d
+                                                             format:NSPropertyListXMLFormat_v1_0
+                                                            options:0
+                                                              error:nil];
+    return write_file_atomic(path, std::string((const char*)xml.bytes, xml.length), 0644);
+}
 
 // ---- start at login ----------------------------------------------------------------
 
@@ -38,12 +52,8 @@ bool set_autostart(bool on, std::string* err)
         @"ProcessType" : @"Interactive",               // no throttling
         @"AssociatedBundleIdentifiers" : BUNDLE_ID,  // for the list of login items in System Settings
     };
-    NSData* xml = [NSPropertyListSerialization dataWithPropertyList:agent
-                                                             format:NSPropertyListXMLFormat_v1_0
-                                                            options:0
-                                                              error:nil];
     make_dirs(path_dirname(path));
-    if (!write_file_atomic(path, std::string((const char*)xml.bytes, xml.length), 0644)) {
+    if (!write_plist(path, agent)) {
         *err = "cannot write " + path + ": " + errno_str();
         return false;
     }
@@ -83,21 +93,145 @@ static NSData* icns_data()
     return d;
 }
 
-// Gives the bundle a signature that covers all of it. macOS ties privacy
-// permissions such as Full Disk Access to it.
-static void sign(const std::string& bundle)
+// Runs a system tool; returns its output, or nil if it failed.
+static NSString* run_tool(NSString* tool, NSArray<NSString*>* args)
 {
     NSTask* t = [NSTask new];
-    t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/codesign"];
-    t.arguments = @[ @"--force", @"--sign", @"-", ns(bundle) ];
-    t.standardOutput = t.standardError = NSFileHandle.fileHandleWithNullDevice;
+    NSPipe* out = [NSPipe pipe];
+    t.executableURL = [NSURL fileURLWithPath:tool];
+    t.arguments = args;
+    t.standardOutput = out;
+    t.standardError = NSFileHandle.fileHandleWithNullDevice;
     if (![t launchAndReturnError:nil]) {
-        LOGW("cannot run codesign");
-        return;
+        LOGW("cannot run %s", tool.UTF8String);
+        return nil;
     }
+    NSData* d = [out.fileHandleForReading readDataToEndOfFile];
     [t waitUntilExit];
-    if (t.terminationStatus != 0) LOGW("codesign failed (%d)", t.terminationStatus);
+    if (t.terminationStatus != 0) {
+        LOGW("%s failed (%d)", tool.UTF8String, t.terminationStatus);
+        return nil;
+    }
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
 }
+
+// Gives the bundle a signature that covers all of it. macOS ties privacy
+// permissions such as Full Disk Access to it.
+static bool sign(const std::string& bundle, const std::string& entitlements = "")
+{
+    NSMutableArray<NSString*>* args = [@[ @"--force", @"--sign", @"-" ] mutableCopy];
+    if (!entitlements.empty()) [args addObjectsFromArray:@[ @"--entitlements", ns(entitlements) ]];
+    [args addObject:ns(bundle)];
+    return run_tool(@"/usr/bin/codesign", args) != nil;
+}
+
+// ---- Finder extension ----------------------------------------------------------------
+
+// The program next to bup_ui becomes an extension bundle inside `app`.
+static bool add_extension(const std::string& app, const std::string& program, std::string* err)
+{
+    std::string ext = extension_path(app);
+    std::string entitlements = app + "/entitlements.plist";
+    NSString* port = @(finder_port_name().c_str());
+    NSDictionary* info = @{
+        @"CFBundleIdentifier" : FINDER_BUNDLE_ID,
+        @"CFBundleName" : @"bup backup",
+        @"CFBundleDisplayName" : @"bup backup",
+        @"CFBundleExecutable" : @"bup_finder",
+        @"CFBundlePackageType" : @"XPC!",
+        @"CFBundleShortVersionString" : @BUP_VERSION_STRING,
+        @"CFBundleVersion" : @BUP_VERSION_STRING,
+        @"CFBundleInfoDictionaryVersion" : @"6.0",
+        @"CFBundleSupportedPlatforms" : @[ @"MacOSX" ],
+        @"LSUIElement" : @YES,
+        FINDER_PORT_KEY : port,
+        @"NSExtension" : @{
+            @"NSExtensionAttributes" : @{},
+            @"NSExtensionPointIdentifier" : @"com.apple.FinderSync",
+            @"NSExtensionPrincipalClass" : @"BupFinderSync",
+        },
+    };
+    // The Finder only runs sandboxed extensions. All that this one may do is
+    // talk to bup_ui.
+    NSDictionary* rights = @{
+        @"com.apple.security.app-sandbox" : @YES,
+        @"com.apple.security.temporary-exception.mach-lookup.global-name" : @[ port ],
+    };
+    if (!make_dirs(ext + "/Contents/MacOS") || !write_plist(ext + "/Contents/Info.plist", info) ||
+        !write_plist(entitlements, rights)) {
+        *err = "cannot create " + ext + ": " + errno_str();
+        return false;
+    }
+    NSError* e = nil;
+    if (![NSFileManager.defaultManager copyItemAtPath:ns(program) toPath:ns(ext + "/Contents/MacOS/bup_finder") error:&e]) {
+        *err = std::string("cannot copy bup_finder: ") + e.localizedDescription.UTF8String;
+        return false;
+    }
+    bool ok = sign(ext, entitlements);
+    os_unlink(entitlements);
+    if (!ok) *err = "cannot sign the Finder extension";
+    return ok;
+}
+
+// macOS keeps one list of extensions per user, whatever $HOME says: an app in
+// another (test) home must not replace the user's own.
+static bool manages_extensions()
+{
+    if (!os_env("BUP_TEST_FINDER").empty()) return true;
+    struct passwd* pw = getpwuid(getuid());
+    return pw && path_equal(home_dir(), pw->pw_dir);
+}
+
+static NSString* pluginkit(NSArray<NSString*>* args) { return run_tool(@"/usr/bin/pluginkit", args); }
+
+bool overlays_enabled()
+{
+    return manages_extensions() && [pluginkit(@[ @"-m", @"-i", FINDER_BUNDLE_ID ]) hasPrefix:@"+"];
+}
+
+static void elect_extension(bool on) { pluginkit(@[ @"-e", on ? @"use" : @"ignore", @"-i", FINDER_BUNDLE_ID ]); }
+
+static void register_extension()
+{
+    if (!manages_extensions() || !os_exists(extension_path(app_path()))) return;
+    // The app first: macOS ignores extensions of apps it does not know.
+    OSStatus rc = LSRegisterURL((__bridge CFURLRef)[NSURL fileURLWithPath:ns(app_path())], true);
+    if (rc != noErr) LOGW("cannot register the app: %d", (int)rc);
+    pluginkit(@[ @"-a", ns(extension_path(app_path())) ]);
+}
+
+static void unregister_extension()
+{
+    if (manages_extensions() && os_exists(extension_path(app_path())))
+        pluginkit(@[ @"-r", ns(extension_path(app_path())) ]);
+}
+
+bool overlays_change(bool on, std::string* err)
+{
+    if (!manages_extensions()) {
+        *err = "the Finder extension can only be changed for your own home folder";
+        return false;
+    }
+    if (on) {
+        if (!os_exists(extension_path(app_path())) && !set_launcher(true, err)) return false;
+        if (!os_exists(extension_path(app_path()))) {
+            *err = "bup_finder is missing next to " + os_self_exe();
+            return false;
+        }
+        register_extension();
+    }
+    elect_extension(on);
+    // The list is updated with a delay.
+    for (int i = 0; i < 30; i++) {
+        if (overlays_enabled() == on) return true;
+        os_sleep_ms(100);
+    }
+    *err = "macOS did not accept the change. Look for \"bup backup\" in System Settings > General > Login Items & "
+           "Extensions.";
+    return false;
+}
+
+// ---- application bundle, continued ----------------------------------------------------
 
 static bool remove_bundle(const std::string& path, std::string* err)
 {
@@ -117,7 +251,10 @@ bool set_launcher(bool on, std::string* err)
             return false;
         }
     }
-    if (!on) return remove_bundle(app, err);
+    if (!on) {
+        unregister_extension();
+        return remove_bundle(app, err);
+    }
     std::string self = os_self_exe();
     if (path_equal(self, app_exe())) return true;  // running from there
 
@@ -138,12 +275,20 @@ bool set_launcher(bool on, std::string* err)
         *err = std::string("cannot copy bup_ui: ") + e.localizedDescription.UTF8String;
         ok = false;
     }
+    std::string finder = path_dirname(self) + "/bup_finder";
+    if (ok && os_exists(finder)) ok = add_extension(tmp, finder, err);
     if (ok) {
+        bool overlays = overlays_enabled();
         sign(tmp);
         ok = remove_bundle(app, err);
         if (ok && !os_rename(tmp, app)) {
             *err = "cannot create " + app + ": " + errno_str();
             ok = false;
+        }
+        if (ok) register_extension();
+        if (ok && overlays) {  // off and on again: the Finder then loads the new one
+            elect_extension(false);
+            elect_extension(true);
         }
     }
     if (!ok) {
